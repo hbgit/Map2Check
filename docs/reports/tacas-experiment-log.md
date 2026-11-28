@@ -1614,3 +1614,26 @@ braço, com a máquina disputada (o BenchExec avisou de swap).
   - a rodada roda no `install_wasm_j100`, cópia congelada do build sem o harness da #72 nem
     o conserto do `--debug`, que não afetam programas com `_start`. O diff-fonte fica em
     `tacas-results/JBCS/wasm-juliet-100.source.diff`.
+
+### Juliet WASM, 100 execuções: primeira rodada e um falso positivo (2026-11-28)
+
+- **Rodada:** `install_wasm_j100` (commit `7af44b3f1` sem o harness da #72), 290 s,
+  `tests/juliet/wasm/corpus-50.csv`. Os resultados estão em
+  `tacas-results/JBCS/wasm-juliet-100/`.
+- **Bad:** 41/50 `FALSE` (28 `valid-deref`, 14 `valid-free` no total das 100) e 9 `TRUE`.
+  Os 9 são todos de pilha (`alloca`, arrays declarados ou índice negativo/grande em array
+  local): CWE121 ×3, 124 ×2, 126 ×2, 127 ×2.
+- **Good:** 42/50 `TRUE`, 7 `TIMEOUT` e 1 `FALSE`.
+  - Os 7 são os 5 `fgets` e os 2 `CWE761 console`, todos com stdin simbólico.
+  - O `FALSE` é o `CWE416_Use_After_Free__return_freed_ptr_01`.
+- **O falso positivo:** o `printLine` de uma string de 9 bytes faz o `strlen` do musl ler
+  a palavra alinhada que começa no offset 8 e passa 3 bytes do fim do bloco. O nativo faz o
+  mesmo sem problema, porque a leitura não sai do chunk.
+  - Correção: um load de 4 ou 8 bytes, alinhado, cujo primeiro byte está no bloco e que não
+    passa da próxima fronteira de alinhamento é tolerado.
+  - Stores e `memory_copy` continuam estritos.
+  - Novo caso `strlen_tail_ok` no `test_wasm_pipeline.sh`.
+  - Os três casos reconferidos (CWE416 `return_freed_ptr`, CWE122 `c_CWE129_large`, CWE126
+    `malloc_char_memcpy`) dão bad `FALSE`, good `TRUE`.
+- **Consequência:** como a semântica da checagem mudou, a rodada do artigo é refeita
+  inteira no build do commit do PR.

@@ -897,7 +897,8 @@ void MemoryTrackPass::prepareMap2CheckInstructions() {
 
     this->map2check_wasm_check_access = F.getParent()->getOrInsertFunction(
         "map2check_wasm_check_access", Type::getVoidTy(*this->Ctx),
-        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx));
+        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx),
+        Type::getInt32Ty(*this->Ctx));
   }
 }
 
@@ -1118,22 +1119,26 @@ void MemoryTrackPass::instrumentWasmMemory(Function &F) {
     auto offset = [&](unsigned arg) {
       return before.CreateZExtOrTrunc(call->getArgOperand(arg), i64);
     };
-    auto check = [&](Value *at, Value *width) {
-      before.CreateCall(this->map2check_wasm_check_access, {at, width});
+    auto check = [&](Value *at, Value *width, bool isLoad) {
+      before.CreateCall(this->map2check_wasm_check_access,
+                        {at, width, ConstantInt::get(i32, isLoad ? 1 : 0)});
     };
 
     if (uint64_t width = wasmAccessWidth(name)) {
       if (call->arg_size() >= 2 && call->getArgOperand(0)->getType()->isPointerTy())
-        check(offset(1), ConstantInt::get(i64, width));
+        check(offset(1), ConstantInt::get(i64, width),
+              name.substr(4).startswith("load"));
       continue;
     }
     if (name == "memory_copy" && call->arg_size() == 5) {
-      check(offset(2), offset(4));
-      check(offset(3), offset(4));
+      // Both strict: a copy of n bytes reads all n -- the word over-read
+      // tolerance is for wasi-libc's word-at-a-time scans, single loads.
+      check(offset(2), offset(4), false);
+      check(offset(3), offset(4), false);
       continue;
     }
     if (name == "memory_fill" && call->arg_size() == 4) {
-      check(offset(1), offset(3));
+      check(offset(1), offset(3), false);
       continue;
     }
 

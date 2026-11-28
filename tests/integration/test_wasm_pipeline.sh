@@ -89,6 +89,16 @@ case_ printf_ok TRUE "" --memtrack <<'EOF'
 #include <stdio.h>
 int main(void) { printf("%d %s\n", 42, "ok"); return 0; }
 EOF
+# wasi-libc's strlen reads an aligned word at a time, past the terminator of
+# a 9-byte block; harmless, and not an overflow (Juliet CWE416
+# return_freed_ptr, good variant, was FALSE)
+case_ strlen_tail_ok TRUE "" --memtrack <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void) { char *p = malloc(9); if (!p) return 1; strcpy(p, "GoodSink");
+  printf("%s %zu\n", p, strlen(p)); free(p); return 0; }
+EOF
 case_ div_ok TRUE "" --memtrack <<'EOF'
 int main(void) { volatile int z = 0, x = 10; if (z != 0) return x / z; return 0; }
 EOF

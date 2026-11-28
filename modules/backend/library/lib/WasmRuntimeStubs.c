@@ -783,7 +783,29 @@ void map2check_wasm_alloc_leave(int32_t kind, uint64_t ret, uint64_t a0,
     }
 }
 
-void map2check_wasm_check_access(uint64_t offset, uint64_t size) {
+/* An aligned word load whose first byte is inside a live block and that does
+ * not cross the next alignment boundary past the block's end. musl's string
+ * functions (strlen, memchr, strchr... in wasi-libc) read a word at a time
+ * once aligned, and read up to 3 (7) bytes past the terminator inside the
+ * last word: harmless, the word never leaves the allocator's chunk, but read
+ * strictly it made a correct program FALSE (Juliet CWE416 return_freed_ptr,
+ * good variant: printLine of a 9-byte string). Loads only: a store past the
+ * end is a write the program did itself. */
+static int word_overread_of_block(uint64_t offset, uint64_t size) {
+    if ((size != 4 && size != 8) || offset % size != 0) return 0;
+    for (unsigned i = g_block_count; i > 0; i--) {
+        unsigned b = i - 1;
+        if (!g_block_live[b]) continue;
+        uint64_t start = g_block_start[b], end = start + g_block_size[b];
+        uint64_t rounded = (end + size - 1) / size * size;
+        if (offset >= start && offset < end && offset + size <= rounded)
+            return 1;
+    }
+    return 0;
+}
+
+void map2check_wasm_check_access(uint64_t offset, uint64_t size,
+                                 int32_t is_load) {
     if (g_alloc_depth > 0 || size == 0) return;
     if (offset < g_null_limit) {
         write_property(M2C_FALSE_DEREF, 0, "");
@@ -799,6 +821,7 @@ void map2check_wasm_check_access(uint64_t offset, uint64_t size) {
             end <= g_block_start[b] + g_block_size[b])
             return;
     }
+    if (is_load && word_overread_of_block(offset, size)) return;
     write_property(M2C_FALSE_DEREF, 0, "");
     map2check_error();
 }

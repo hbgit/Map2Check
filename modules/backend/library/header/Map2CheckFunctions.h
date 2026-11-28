@@ -84,6 +84,7 @@ void map2check_next_current_step();
 void map2check_wasm_alloc_enter(int32_t kind, uint64_t a0);
 void map2check_wasm_alloc_leave(int32_t kind, uint64_t ret, uint64_t a0,
                                 uint64_t a1);
-void map2check_wasm_check_access(uint64_t offset, uint64_t access_size);
+void map2check_wasm_check_access(uint64_t offset, uint64_t access_size,
+                                 int32_t is_load);
 
 #endif

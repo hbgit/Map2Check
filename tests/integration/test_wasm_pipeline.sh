@@ -10,6 +10,8 @@
 # Expectations:
 #   TRUE      VERIFICATION SUCCEEDED
 #   FALSE:<p> VERIFICATION FAILED, the property line containing <p>
+#   FALSE:<p>@<f>  ... and the reported site (the module's call stack,
+#             innermost first) containing <f>
 #   NOTFALSE  SUCCEEDED or UNKNOWN (a safe program KLEE cannot exhaust)
 #   RC:<n>    refused with exit code <n>
 #   LIMIT     a documented limitation: the verdict is printed, not checked
@@ -37,7 +39,7 @@ case_() {
       -o "$TMPDIR/$name.wasm" > "$TMPDIR/$name.cc" 2>&1; then
     echo "  FAIL  $name: does not compile"; FAILED=$((FAILED+1)); return
   fi
-  local work out rc verdict property
+  local work out rc verdict property site
   work=$(mktemp -d)
   out=$(cd "$work" && timeout -k 10 $((BUDGET + 60)) "$MAP2CHECK" --wasm \
       --timeout "$BUDGET" "$@" "$TMPDIR/$name.wasm" 2>&1 < /dev/null)
@@ -47,17 +49,22 @@ case_() {
       grep -oE 'VERIFICATION (SUCCEEDED|FAILED|UNKNOWN)' | tail -1)
   property=$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' |
       grep -A2 'Violated property' | tail -1 | tr -d '\t')
-  local ok=0
+  site=$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' |
+      grep -A1 'Violated property' | tail -1 | sed 's/.* function //')
+  local ok=0 want=${expect#FALSE:}
   case $expect in
     TRUE) [ "$verdict" = "VERIFICATION SUCCEEDED" ] && ok=1 ;;
+    FALSE:*@*) [ "$verdict" = "VERIFICATION FAILED" ] &&
+               echo "$property" | grep -q "${want%@*}" &&
+               echo "$site" | grep -q -- "${want#*@}" && ok=1 ;;
     FALSE:*) [ "$verdict" = "VERIFICATION FAILED" ] &&
-               echo "$property" | grep -q "${expect#FALSE:}" && ok=1 ;;
+               echo "$property" | grep -q "$want" && ok=1 ;;
     NOTFALSE) [ -n "$verdict" ] && [ "$verdict" != "VERIFICATION FAILED" ] && ok=1 ;;
     RC:*) [ "$rc" = "${expect#RC:}" ] && ok=1 ;;
     LIMIT) echo "  INFO  $name: ${verdict:-rc=$rc} (documented limitation)"; return ;;
   esac
   if [ $ok = 1 ]; then
-    echo "  PASS  $name: ${verdict:-rc=$rc} ${property}"
+    echo "  PASS  $name: ${verdict:-rc=$rc} ${property} ${site:+at $site}"
     PASSED=$((PASSED+1))
   else
     echo "  FAIL  $name: expected $expect, got ${verdict:-no verdict} (rc=$rc) ${property}"
@@ -124,10 +131,11 @@ int main(void) { char in[8]; int *h = malloc(10 * sizeof(int)); int d = -1;
 EOF
 
 # --- bugs: FALSE ------------------------------------------------------------
-case_ heap_overflow FALSE:FALSE-DEREF "" --memtrack <<'EOF'
+case_ heap_overflow FALSE:FALSE-DEREF@write_past "" --memtrack <<'EOF'
 #include <stdlib.h>
+__attribute__((noinline)) void write_past(int *p) { p[10] = 999; }
 int main(void) { int *p = malloc(10 * sizeof(int)); if (!p) return 1;
-  p[0] = 42; p[10] = 999; free(p); return 0; }
+  p[0] = 42; write_past(p); free(p); return 0; }
 EOF
 case_ heap_underwrite FALSE:FALSE-DEREF "" --memtrack <<'EOF'
 #include <stdlib.h>
@@ -137,7 +145,7 @@ case_ use_after_free FALSE:FALSE-DEREF "" --memtrack <<'EOF'
 #include <stdlib.h>
 int main(void) { char *p = malloc(4); p[0] = 1; free(p); return p[0]; }
 EOF
-case_ double_free FALSE:FALSE-FREE "" --memtrack <<'EOF'
+case_ double_free FALSE:FALSE-FREE@main "" --memtrack <<'EOF'
 #include <stdlib.h>
 int main(void) { char *p = malloc(4); free(p); free(p); return 0; }
 EOF

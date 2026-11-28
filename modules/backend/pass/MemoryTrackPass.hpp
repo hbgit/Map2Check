@@ -99,6 +99,8 @@ struct MemoryTrackPass : public llvm::PassInfoMixin<MemoryTrackPass> {
   FunctionCallee map2check_wasm_alloc_enter;
   FunctionCallee map2check_wasm_alloc_leave;
   FunctionCallee map2check_wasm_check_access;
+  FunctionCallee map2check_wasm_enter_function;
+  FunctionCallee map2check_wasm_leave_function;
   ConstantInt* scope_value;
   ConstantInt* line_value;
   LLVMContext* Ctx;

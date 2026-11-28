@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -899,6 +900,13 @@ void MemoryTrackPass::prepareMap2CheckInstructions() {
         "map2check_wasm_check_access", Type::getVoidTy(*this->Ctx),
         Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx),
         Type::getInt32Ty(*this->Ctx));
+
+    this->map2check_wasm_enter_function = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_enter_function", Type::getVoidTy(*this->Ctx),
+        PointerType::get(*this->Ctx, 0));
+
+    this->map2check_wasm_leave_function = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_leave_function", Type::getVoidTy(*this->Ctx));
   }
 }
 
@@ -1075,6 +1083,24 @@ uint64_t wasmAccessWidth(llvm::StringRef name) {
   return 0;
 }
 
+// The module's own name for a lifted function: wasm2c writes w2c_<module>_
+// followed by the name, with every character outside [A-Za-z0-9_] escaped as
+// 0xHH ("__wasi_proc_exit" -> "0x5F_wasi_proc_exit").
+std::string wasmSourceName(llvm::StringRef cName, const std::string &prefix) {
+  llvm::StringRef mangled = cName.drop_front(prefix.size());
+  std::string name;
+  for (size_t i = 0; i < mangled.size(); i++) {
+    if (mangled[i] == '0' && i + 3 < mangled.size() && mangled[i + 1] == 'x' &&
+        llvm::isHexDigit(mangled[i + 2]) && llvm::isHexDigit(mangled[i + 3])) {
+      name += static_cast<char>(llvm::hexFromNibbles(mangled[i + 2], mangled[i + 3]));
+      i += 3;
+    } else {
+      name += mangled[i];
+    }
+  }
+  return name;
+}
+
 }  // namespace
 
 /* Memory safety of a module lifted by wasm2c.
@@ -1108,6 +1134,22 @@ void MemoryTrackPass::instrumentWasmMemory(Function &F) {
     for (Instruction &instruction : block) {
       if (CallInst *call = dyn_cast<CallInst>(&instruction)) {
         if (call->getCalledFunction() != nullptr) calls.push_back(call);
+      }
+    }
+  }
+
+  // A function of the module itself (not one of wasm2c's helpers, nor the
+  // generated main): its name goes on the runtime's call stack while it runs,
+  // so a violation can say where it happened.
+  if (!prefix.empty() && F.getName().startswith(prefix) && !F.empty()) {
+    IRBuilder<> entry(&*F.getEntryBlock().getFirstInsertionPt());
+    Value *name = entry.CreateGlobalStringPtr(
+        wasmSourceName(F.getName(), prefix), "m2c_wasm_fn");
+    entry.CreateCall(this->map2check_wasm_enter_function, {name});
+    for (BasicBlock &block : F) {
+      if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+        IRBuilder<> exit(block.getTerminator());
+        exit.CreateCall(this->map2check_wasm_leave_function);
       }
     }
   }

@@ -197,9 +197,12 @@ void wasm_rt_free(void) {
  *                no property of this mode. abort() ends the path the way a
  *                crash would: KLEE records an .err (no TRUE from that run) and
  *                no violation is reported. */
+/* Section 4: the module's functions on the call stack. */
+static const char* violation_site(void);
+
 void wasm_rt_trap(wasm_rt_trap_t code) {
     if (code == WASM_RT_TRAP_OOB) {
-        write_property(M2C_FALSE_DEREF, 0, "");
+        write_property(M2C_FALSE_DEREF, 0, violation_site());
         map2check_error();
         return;
     }
@@ -666,6 +669,47 @@ static uint64_t g_heap_low = UINT64_MAX;
 static int g_heap_untracked = 0;
 static int g_alloc_depth = 0;
 
+/* Where a violation happened: the module's functions on the call stack,
+ * pushed and popped by calls MemoryTrackPass puts at the entry and the
+ * returns of every lifted function, with their names from the module's name
+ * section. The binary has no line table left (wasm2c drops the DWARF), so a
+ * function is the finest location there is; the innermost frames are
+ * reported, innermost first, e.g. "memcpy<-CWE122_..._bad<-main". */
+#define M2C_WASM_FRAMES 64u
+#define M2C_WASM_REPORTED_FRAMES 10u
+static const char* g_frames[M2C_WASM_FRAMES];
+static unsigned g_frame_depth = 0;
+static char g_where[1024];
+
+void map2check_wasm_enter_function(const char* name) {
+    if (g_frame_depth < M2C_WASM_FRAMES) g_frames[g_frame_depth] = name;
+    g_frame_depth++;
+}
+
+void map2check_wasm_leave_function(void) {
+    if (g_frame_depth > 0) g_frame_depth--;
+}
+
+static const char* violation_site(void) {
+    g_where[0] = '\0';
+    unsigned depth = g_frame_depth < M2C_WASM_FRAMES ? g_frame_depth
+                                                     : M2C_WASM_FRAMES;
+    size_t used = 0;
+    for (unsigned k = 0; k < depth && k < M2C_WASM_REPORTED_FRAMES; k++) {
+        const char* name = g_frames[depth - 1 - k];
+        size_t len = strlen(name);
+        if (used + len + 3 >= sizeof(g_where)) break;
+        if (k > 0) {
+            memcpy(g_where + used, "<-", 2);
+            used += 2;
+        }
+        memcpy(g_where + used, name, len);
+        used += len;
+        g_where[used] = '\0';
+    }
+    return g_where;
+}
+
 /* The null page. wasm has no unmapped page 0: a NULL dereference reads or
  * writes linear memory like any other access. wasm-ld puts either nothing
  * there (data first, from --global-base=1024) or the far end of the stack
@@ -706,7 +750,7 @@ static void record_block(uint64_t start, uint64_t size) {
 static void check_free(uint64_t start) {
     if (start == 0 || g_heap_untracked) return;
     if (find_live_block(start) < 0) {
-        write_property(M2C_FALSE_FREE, 0, "");
+        write_property(M2C_FALSE_FREE, 0, violation_site());
         map2check_error();
     }
 }
@@ -732,6 +776,7 @@ void map2check_wasm_reset(void) {
     g_heap_low = UINT64_MAX;
     g_heap_untracked = 0;
     g_alloc_depth = 0;
+    g_frame_depth = 0;
     g_null_limit = M2C_WASM_NULL_PAGE;
     g_stdin_delivered = 0;
     map2check_wasi_memory = NULL;
@@ -808,7 +853,7 @@ void map2check_wasm_check_access(uint64_t offset, uint64_t size,
                                  int32_t is_load) {
     if (g_alloc_depth > 0 || size == 0) return;
     if (offset < g_null_limit) {
-        write_property(M2C_FALSE_DEREF, 0, "");
+        write_property(M2C_FALSE_DEREF, 0, violation_site());
         map2check_error();
         return;
     }
@@ -822,6 +867,6 @@ void map2check_wasm_check_access(uint64_t offset, uint64_t size,
             return;
     }
     if (is_load && word_overread_of_block(offset, size)) return;
-    write_property(M2C_FALSE_DEREF, 0, "");
+    write_property(M2C_FALSE_DEREF, 0, violation_site());
     map2check_error();
 }

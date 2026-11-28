@@ -127,6 +127,20 @@ binaries).
 A TRUE verdict requires an exhaustive KLEE run: see `kleeDroppedPaths()` in
 `modules/frontend/test_suite/ktest_reader.cpp`.
 
+`--entry-function f` on a C program: `NonDetPass` builds `__map2check_entry_harness__`,
+which calls `f` with nondet arguments; it becomes the entry of the other passes.
+
+`--wasm` (memtrack only; other properties are refused with exit 3):
+- the module is lifted with wasm2c (`wasm_lifter.cpp`) and gets a generated `main()`
+  (`Caller::generateWasmWrapperStatic`): `_start`, or for a library module the exports
+  given with `--entry-function`;
+- `MemoryTrackPass -wasm-mode` instruments only wasm2c's load/store/bulk helpers and the
+  allocator calls; the checks themselves, the WASI stubs and the traps live in
+  `modules/backend/library/lib/WasmRuntimeStubs.c`;
+- every file that includes `wasm-rt.h` must be built with `wasmRtCompileFlags()`
+  (`wasm_lifter.hpp`; the stubs' CMake rule repeats them);
+- not checked: overflows inside the stack or globals (no object bounds in a binary).
+
 **Verification modes** (enum `Map2CheckMode`): `MEMTRACK_MODE`, `REACHABILITY_MODE`, `OVERFLOW_MODE`, `ASSERT_MODE`, `MEMCLEANUP_MODE`.
 
 To add a new analysis: extend `callPass()` in [caller.cpp](modules/frontend/caller.cpp) and add a CLI option in [map2check.cpp](modules/frontend/map2check.cpp).

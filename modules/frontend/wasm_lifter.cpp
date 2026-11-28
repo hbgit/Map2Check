@@ -7,6 +7,7 @@
 
 #include "wasm_lifter.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,56 @@
 #include "utils/log.hpp"
 
 namespace Map2Check {
+
+WasmModuleInterface parseWasmHeader(const std::string& headerPath) {
+  WasmModuleInterface iface;
+  std::ifstream header(headerPath);
+  static const std::regex exportComment(R"(/\* export: '(.*)' \*/)");
+  static const std::regex instantiate(
+      R"(void wasm2c_(\S+)_instantiate\(([^)]*)\);)");
+  // RET NAME(w2c_<module>*[ instance][, T]...);
+  static const std::regex function(
+      R"(^(void|u32|u64|f32|f64) (w2c_\S+)\(w2c_\S+\*(?: instance)?((?:, (?:u32|u64|f32|f64))*)\);)");
+  std::string line, pendingExport;
+  bool havePending = false;
+  std::smatch m;
+  while (std::getline(header, line)) {
+    if (iface.moduleName.empty() && std::regex_search(line, m, instantiate)) {
+      iface.moduleName = m[1];
+      const std::string params = m[2];
+      iface.importInstances = static_cast<unsigned>(
+          std::count(params.begin(), params.end(), ','));
+    }
+    if (line.find(" w2c_0x5F_stack_pointer;") != std::string::npos) {
+      iface.hasStackPointer = true;
+    }
+    if (std::regex_search(line, m, exportComment)) {
+      pendingExport = m[1];
+      havePending = true;
+      continue;
+    }
+    if (!havePending) continue;
+    havePending = false;
+    if (pendingExport == "memory" &&
+        line.find("wasm_rt_memory_t*") == 0) {
+      iface.exportsMemory = true;
+      continue;
+    }
+    if (!std::regex_search(line, m, function)) continue;
+    WasmExport e;
+    e.name = pendingExport;
+    e.returnType = m[1];
+    e.cName = m[2];
+    std::string params = m[3];
+    static const std::regex param(R"((u32|u64|f32|f64))");
+    for (std::sregex_iterator it(params.begin(), params.end(), param), end;
+         it != end; ++it) {
+      e.params.push_back((*it)[1]);
+    }
+    iface.functions.push_back(e);
+  }
+  return iface;
+}
 
 WasmLifter::WasmLifter() = default;
 
@@ -63,6 +114,10 @@ WasmLifterResult WasmLifter::lift(const std::string& wasmPath) {
     }
     
     extractMetadata(llPath, result);
+    // Read only for the metadata above; a few hundred KB per run otherwise
+    // left in /tmp.
+    std::remove(llPath.c_str());
+    result.llvmAssemblyPath.clear();
     
     Map2Check::Log::Info("WasmLifter: Lifting complete. Entry point: " + 
                          result.entryPointName);
@@ -178,8 +233,10 @@ void WasmLifter::extractMetadata(const std::string& llPath,
 
   // Default entry point if not found
   if (result.entryPointName.empty()) {
+    // A library (reactor / --no-entry) module: what to call is decided from
+    // its exports and --entry-function (map2check.cpp), not here.
     result.entryPointName = "w2c__start";
-    Map2Check::Log::Warning("WasmLifter: Could not detect entry point, defaulting to w2c__start");
+    Map2Check::Log::Info("WasmLifter: no _start export (a library module)");
   }
 }
 

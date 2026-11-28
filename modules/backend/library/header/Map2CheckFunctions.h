@@ -79,9 +79,12 @@ unsigned map2check_get_current_step();
  */
 void map2check_next_current_step();
 
-/* WASM-specific runtime functions */
-void map2check_wasm_malloc(uint64_t offset, uint64_t size);
-void map2check_wasm_free(uint64_t offset, int line);
-void map2check_wasm_check_access(uint64_t offset, uint64_t access_size);
+/* WASM mode: called from lifted code (MemoryTrackPass, -wasm-mode) and
+ * implemented in WasmRuntimeStubs.c, which is linked in --wasm mode only. */
+void map2check_wasm_alloc_enter(int32_t kind, uint64_t a0);
+void map2check_wasm_alloc_leave(int32_t kind, uint64_t ret, uint64_t a0,
+                                uint64_t a1);
+void map2check_wasm_check_access(uint64_t offset, uint64_t access_size,
+                                 int32_t is_load);
 
 #endif

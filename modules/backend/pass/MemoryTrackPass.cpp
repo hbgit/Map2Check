@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -27,7 +28,7 @@ static llvm::cl::opt<std::string> MemTrackEntryFunction(
 
 static llvm::cl::opt<bool> WasmMode(
     "wasm-mode",
-    llvm::cl::desc("Enable WASM bounds checking on linear memory accesses"),
+    llvm::cl::desc("Check the linear memory of a module lifted by wasm2c"),
     llvm::cl::init(false));
 
 // using namespace llvm;
@@ -546,63 +547,8 @@ void MemoryTrackPass::instrumentInit() {
   }
 }
 
-// TODO(hbgit): use hash table instead of nested "if's"
-bool MemoryTrackPass::isWasmAllocator(llvm::StringRef name) {
-  if (!name.startswith("w2c_")) return false;
-  if (name.contains("wasm_rt_")) return false;
-  return name.endswith("_dlmalloc") || name.endswith("_malloc");
-}
-
-bool MemoryTrackPass::isWasmDeallocator(llvm::StringRef name) {
-  if (!name.startswith("w2c_")) return false;
-  if (name.contains("wasm_rt_")) return false;
-  return name.endswith("_dlfree") || name.endswith("_free");
-}
-
-void MemoryTrackPass::instrumentWasmMalloc() {
-  CallInst *callInst = dyn_cast<CallInst>(&*this->currentInstruction);
-  auto j = this->currentInstruction;
-  ++j;
-  IRBuilder<> builder(BBIteratorToInst(j));
-
-  // Arg 1 = size (i32)
-  Value *size32 = callInst->getArgOperand(1);
-  Value *size64 = builder.CreateZExt(size32, Type::getInt64Ty(*this->Ctx));
-
-  // callInst (return value) = offset i32 → i64
-  Value *offset64 = builder.CreateZExt(callInst, Type::getInt64Ty(*this->Ctx));
-
-  Value *args[] = {offset64, size64};
-  builder.CreateCall(map2check_wasm_malloc, args);
-}
-
-void MemoryTrackPass::instrumentWasmFree() {
-  CallInst *callInst = dyn_cast<CallInst>(&*this->currentInstruction);
-  auto j = this->currentInstruction;
-  IRBuilder<> builder(BBIteratorToInst(j));
-
-  // Arg 1 = offset (i32) → i64
-  Value *offset32 = callInst->getArgOperand(1);
-  Value *offset64 = builder.CreateZExt(offset32, Type::getInt64Ty(*this->Ctx));
-
-  Value *args[] = {offset64, this->line_value};
-  builder.CreateCall(map2check_wasm_free, args);
-}
-
 void MemoryTrackPass::switchCallInstruction() {
   llvm::StringRef calleeName = this->calleeFunction->getName();
-
-  // WASM mode: intercept wasm2c allocator functions
-  if (WasmModeActive) {
-    if (isWasmAllocator(calleeName)) {
-      this->instrumentWasmMalloc();
-      return;
-    }
-    if (isWasmDeallocator(calleeName)) {
-      this->instrumentWasmFree();
-      return;
-    }
-  }
 
   // TODO(hbgit): Resolve SVCOMP ISSUE
   if (this->calleeFunction->getName() == "free") {
@@ -941,17 +887,26 @@ void MemoryTrackPass::prepareMap2CheckInstructions() {
       PointerType::get(*this->Ctx, 0));
 
   if (WasmModeActive) {
-    this->map2check_wasm_malloc = F.getParent()->getOrInsertFunction(
-        "map2check_wasm_malloc", Type::getVoidTy(*this->Ctx),
-        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx));
+    Type *i32 = Type::getInt32Ty(*this->Ctx);
+    Type *i64 = Type::getInt64Ty(*this->Ctx);
+    this->map2check_wasm_alloc_enter = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_alloc_enter", Type::getVoidTy(*this->Ctx), i32, i64);
 
-    this->map2check_wasm_free = F.getParent()->getOrInsertFunction(
-        "map2check_wasm_free", Type::getVoidTy(*this->Ctx),
-        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx));
+    this->map2check_wasm_alloc_leave = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_alloc_leave", Type::getVoidTy(*this->Ctx), i32, i64,
+        i64, i64);
 
     this->map2check_wasm_check_access = F.getParent()->getOrInsertFunction(
         "map2check_wasm_check_access", Type::getVoidTy(*this->Ctx),
-        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx));
+        Type::getInt64Ty(*this->Ctx), Type::getInt64Ty(*this->Ctx),
+        Type::getInt32Ty(*this->Ctx));
+
+    this->map2check_wasm_enter_function = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_enter_function", Type::getVoidTy(*this->Ctx),
+        PointerType::get(*this->Ctx, 0));
+
+    this->map2check_wasm_leave_function = F.getParent()->getOrInsertFunction(
+        "map2check_wasm_leave_function", Type::getVoidTy(*this->Ctx));
   }
 }
 
@@ -1007,6 +962,17 @@ PreservedAnalyses MemoryTrackPass::run(Function &F,
   this->prepareMap2CheckInstructions();
   // this->instrumentInit(); //overhead BUG
 
+  // A lifted module's own memory is its linear memory, and that is all
+  // --wasm checks. The native pointers in wasm2c's code (the instance, the
+  // memory's data buffer the runtime callocs, va_lists) belong to the
+  // runtime: tracked natively, every access to the linear memory was a
+  // dereference of an untracked block (FALSE-DEREF in load_data, on every
+  // module).
+  if (WasmModeActive) {
+    this->instrumentWasmMemory(F);
+    return PreservedAnalyses::none();
+  }
+
   if (F.getName() == MemTrackEntryFunction) {
     this->functionsValues.push_back(this->currentFunction);
     this->mainFunctionInitialized = true;
@@ -1024,20 +990,12 @@ PreservedAnalyses MemoryTrackPass::run(Function &F,
       } else if (dyn_cast<StoreInst>(&*this->currentInstruction) != NULL) {
         this->getDebugInfo();
         this->runOnStoreInstruction();
-        if (WasmModeActive) {
-          auto* SI = cast<StoreInst>(&*i);
-          instrumentWasmBoundsCheck(&*i, SI->getPointerOperand(), SI->getValueOperand()->getType());
-        }
       } else if (dyn_cast<AllocaInst>(&*this->currentInstruction) != NULL) {
         this->getDebugInfo();
         this->runOnAllocaInstruction();
       } else if (dyn_cast<LoadInst>(&*this->currentInstruction) != NULL) {
         this->getDebugInfo();
         this->runOnLoadInstruction();
-        if (WasmModeActive) {
-          auto* LI = cast<LoadInst>(&*i);
-          instrumentWasmBoundsCheck(&*i, LI->getPointerOperand(), LI->getType());
-        }
       }
     }
   }
@@ -1045,30 +1003,200 @@ PreservedAnalyses MemoryTrackPass::run(Function &F,
   return PreservedAnalyses::none();
 }
 
-void MemoryTrackPass::instrumentWasmBoundsCheck(llvm::Instruction* I,
-                                                  llvm::Value* ptr,
-                                                  llvm::Type* accessType) {
-  // Extract offset from GEP into w2c_memory.data
-  Value* stripped = ptr->stripPointerCasts();
-  auto* GEP = dyn_cast<GetElementPtrInst>(stripped);
-  if (!GEP) return;
+namespace {
 
-  if (GEP->getNumOperands() < 3) return;
-  Value* offset = GEP->getOperand(GEP->getNumOperands() - 1);
-  if (!offset) return;
+// The kinds map2check_wasm_alloc_enter/_leave take (WasmRuntimeStubs.c).
+enum WasmAllocKind : int32_t {
+  kWasmNotAllocator = 0,
+  kWasmMalloc = 1,
+  kWasmCalloc = 2,
+  kWasmRealloc = 3,
+  kWasmAligned = 4,
+  kWasmFree = 5,
+};
 
-  Module* M = I->getModule();
-  if (!M) return;
-  const DataLayout DL(M);
-  uint64_t accessSize = DL.getTypeStoreSize(accessType);
-  auto* int64Ty = Type::getInt64Ty(I->getContext());
+// "w2c_<module>_", the prefix wasm2c gives every function of the module,
+// read off the one function whose name it always emits:
+// wasm2c_<module>_instantiate. Empty if the module was not lifted by wasm2c.
+std::string wasmFunctionPrefix(const Module &M) {
+  static const std::string head = "wasm2c_", tail = "_instantiate";
+  for (const Function &G : M) {
+    llvm::StringRef name = G.getName();
+    if (name.size() > head.size() + tail.size() && name.startswith(head) &&
+        name.endswith(tail)) {
+      return "w2c_" +
+             name.drop_front(head.size()).drop_back(tail.size()).str() + "_";
+    }
+  }
+  return "";
+}
 
-  IRBuilder<> builder(I);
-  Value* offset64 = builder.CreateZExtOrTrunc(offset, int64Ty);
-  Value* sizeVal = ConstantInt::get(int64Ty, accessSize);
+// The allocator a call goes to, by the function's name in the module (the
+// wasm name section, which wasi-sdk keeps) and its shape. A module without
+// names has no recognisable allocator: its heap is then never checked.
+WasmAllocKind wasmAllocKind(const Function &callee, const std::string &prefix) {
+  llvm::StringRef name = callee.getName();
+  if (prefix.empty() || !name.startswith(prefix)) return kWasmNotAllocator;
+  name = name.drop_front(prefix.size());
+  const unsigned params = callee.arg_size();
+  const bool returnsOffset = callee.getReturnType()->isIntegerTy(32);
+  if ((name == "malloc" || name == "dlmalloc") && params == 2 && returnsOffset)
+    return kWasmMalloc;
+  if ((name == "calloc" || name == "dlcalloc") && params == 3 && returnsOffset)
+    return kWasmCalloc;
+  if ((name == "realloc" || name == "dlrealloc") && params == 3 &&
+      returnsOffset)
+    return kWasmRealloc;
+  if ((name == "aligned_alloc" || name == "memalign" || name == "dlmemalign") &&
+      params == 3 && returnsOffset)
+    return kWasmAligned;
+  if ((name == "free" || name == "dlfree") && params == 2 &&
+      callee.getReturnType()->isVoidTy())
+    return kWasmFree;
+  return kWasmNotAllocator;
+}
 
-  Value* args[] = {offset64, sizeVal};
-  builder.CreateCall(map2check_wasm_check_access, args);
+// The width in bytes of one of wasm2c's load/store helpers
+// (i32_load, i64_store16, f64_load_default32, ...), or 0 if `name` is not
+// one. The *_unchecked variants are what the helpers themselves call: they
+// are left out so an access is checked once.
+uint64_t wasmAccessWidth(llvm::StringRef name) {
+  if (name.endswith("_unchecked")) return 0;
+  if (name.endswith("_default32")) name = name.drop_back(10);
+  if (name.size() < 7 || name[3] != '_') return 0;
+  llvm::StringRef type = name.take_front(3);
+  if (type != "i32" && type != "i64" && type != "f32" && type != "f64")
+    return 0;
+  llvm::StringRef op = name.drop_front(4);
+  if (op.startswith("load")) {
+    op = op.drop_front(4);
+  } else if (op.startswith("store")) {
+    op = op.drop_front(5);
+  } else {
+    return 0;
+  }
+  if (op.empty()) return (type == "i32" || type == "f32") ? 4 : 8;
+  if (op.endswith("_s") || op.endswith("_u")) op = op.drop_back(2);
+  if (op == "8") return 1;
+  if (op == "16") return 2;
+  if (op == "32") return 4;
+  return 0;
+}
+
+// The module's own name for a lifted function: wasm2c writes w2c_<module>_
+// followed by the name, with every character outside [A-Za-z0-9_] escaped as
+// 0xHH ("__wasi_proc_exit" -> "0x5F_wasi_proc_exit").
+std::string wasmSourceName(llvm::StringRef cName, const std::string &prefix) {
+  llvm::StringRef mangled = cName.drop_front(prefix.size());
+  std::string name;
+  for (size_t i = 0; i < mangled.size(); i++) {
+    if (mangled[i] == '0' && i + 3 < mangled.size() && mangled[i + 1] == 'x' &&
+        llvm::isHexDigit(mangled[i + 2]) && llvm::isHexDigit(mangled[i + 3])) {
+      name += static_cast<char>(llvm::hexFromNibbles(mangled[i + 2], mangled[i + 3]));
+      i += 3;
+    } else {
+      name += mangled[i];
+    }
+  }
+  return name;
+}
+
+}  // namespace
+
+/* Memory safety of a module lifted by wasm2c.
+ *
+ * Every access the module makes to its linear memory goes through one of
+ * wasm2c's helpers, called with the memory and the offset: i32_load(mem,
+ * addr), i64_store8_default32(mem, addr, v), memory_copy(dst, src, d, s, n),
+ * memory_fill(mem, d, v, n). The helpers copy with memcpy/memmove/memset, so
+ * the accesses are not loads or stores the pass could recognise -- the
+ * offset is only visible at the call. Each such call gets a
+ * map2check_wasm_check_access(offset, width) before it.
+ *
+ * Every call to the module's allocator (malloc, calloc, realloc,
+ * aligned_alloc, free, and dlmalloc's own names) is bracketed by
+ * map2check_wasm_alloc_enter/_leave, which keep the table of blocks the
+ * program holds and switch the checks off while the allocator runs. What the
+ * runtime makes of them is in WasmRuntimeStubs.c.
+ *
+ * Until 2026-11 this checked the last index of every GEP feeding a load or a
+ * store against the native allocation log. Those were struct fields of
+ * wasm2c's instance (field 2 read as "offset 2"), never the linear memory:
+ * every module, even `int main(void){return 0;}`, came out FALSE. */
+void MemoryTrackPass::instrumentWasmMemory(Function &F) {
+  Module *M = F.getParent();
+  const std::string prefix = wasmFunctionPrefix(*M);
+  Type *i32 = Type::getInt32Ty(*this->Ctx);
+  Type *i64 = Type::getInt64Ty(*this->Ctx);
+
+  std::vector<CallInst *> calls;
+  for (BasicBlock &block : F) {
+    for (Instruction &instruction : block) {
+      if (CallInst *call = dyn_cast<CallInst>(&instruction)) {
+        if (call->getCalledFunction() != nullptr) calls.push_back(call);
+      }
+    }
+  }
+
+  // A function of the module itself (not one of wasm2c's helpers, nor the
+  // generated main): its name goes on the runtime's call stack while it runs,
+  // so a violation can say where it happened.
+  if (!prefix.empty() && F.getName().startswith(prefix) && !F.empty()) {
+    IRBuilder<> entry(&*F.getEntryBlock().getFirstInsertionPt());
+    Value *name = entry.CreateGlobalStringPtr(
+        wasmSourceName(F.getName(), prefix), "m2c_wasm_fn");
+    entry.CreateCall(this->map2check_wasm_enter_function, {name});
+    for (BasicBlock &block : F) {
+      if (llvm::isa<llvm::ReturnInst>(block.getTerminator())) {
+        IRBuilder<> exit(block.getTerminator());
+        exit.CreateCall(this->map2check_wasm_leave_function);
+      }
+    }
+  }
+
+  for (CallInst *call : calls) {
+    Function *callee = call->getCalledFunction();
+    llvm::StringRef name = callee->getName();
+    IRBuilder<> before(call);
+    auto offset = [&](unsigned arg) {
+      return before.CreateZExtOrTrunc(call->getArgOperand(arg), i64);
+    };
+    auto check = [&](Value *at, Value *width, bool isLoad) {
+      before.CreateCall(this->map2check_wasm_check_access,
+                        {at, width, ConstantInt::get(i32, isLoad ? 1 : 0)});
+    };
+
+    if (uint64_t width = wasmAccessWidth(name)) {
+      if (call->arg_size() >= 2 && call->getArgOperand(0)->getType()->isPointerTy())
+        check(offset(1), ConstantInt::get(i64, width),
+              name.substr(4).startswith("load"));
+      continue;
+    }
+    if (name == "memory_copy" && call->arg_size() == 5) {
+      // Both strict: a copy of n bytes reads all n -- the word over-read
+      // tolerance is for wasi-libc's word-at-a-time scans, single loads.
+      check(offset(2), offset(4), false);
+      check(offset(3), offset(4), false);
+      continue;
+    }
+    if (name == "memory_fill" && call->arg_size() == 4) {
+      check(offset(1), offset(3), false);
+      continue;
+    }
+
+    const WasmAllocKind kind = wasmAllocKind(*callee, prefix);
+    if (kind == kWasmNotAllocator) continue;
+    Value *a0 = offset(1);
+    Value *a1 = call->arg_size() >= 3 ? offset(2) : ConstantInt::get(i64, 0);
+    Value *kindValue = ConstantInt::get(i32, kind);
+    before.CreateCall(this->map2check_wasm_alloc_enter, {kindValue, a0});
+    IRBuilder<> after(call->getNextNode());
+    Value *ret = kind == kWasmFree
+                     ? static_cast<Value *>(ConstantInt::get(i64, 0))
+                     : after.CreateZExt(call, i64);
+    after.CreateCall(this->map2check_wasm_alloc_leave,
+                     {kindValue, ret, a0, a1});
+  }
 }
 
 // --- New Pass Manager plugin registration ---

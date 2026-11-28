@@ -1487,3 +1487,130 @@ braço, com a máquina disputada (o BenchExec avisou de swap).
 - **mg6 em relação ao mg4:** steplocals (74,7 → 4,0) e filler_pr_ci-166 (41,6 → 2,0) caíram
   até o nível da base; softmax e cartpole ficaram abaixo do mg4. Com uma execução só, não
   dá para separar o efeito do ruído.
+
+### Juliet WASM da campanha JBCS: o `OVERFLOW` não discrimina (2026-11-27)
+
+- **Resultado** (`tacas-results/JBCS/wasm-juliet/results.csv`, 290 s):
+  - bad: 15/15 `FALSE`;
+  - good: 15/15 `FALSE`, quando o esperado é `TRUE`.
+  - As 30 execuções reportam a mesma violação, `OVERFLOW` em `map2check_property line 0`.
+- **Teste mínimo:** um `int main(void){return 0;}`, compilado com wasi-sdk 33 e rodado com
+  `--wasm --memtrack`, também dá `FALSE`/`OVERFLOW`. O mesmo código lifted, compilado nativo
+  com os `WasmRuntimeStubs` e sem instrumentação, termina sem trap. O falso alarme vem da
+  instrumentação, não do runtime.
+- **Causa:** `MemoryTrackPass::instrumentWasmBoundsCheck`, inalterada desde `524463b05`
+  (2026-07-04).
+  - Ela trata o último índice de qualquer GEP com 3 ou mais operandos como offset na memória
+    linear.
+  - Na prática, isso pega acessos a campos de struct do wasm2c: `w2c_<mod>` campos 1 e 2,
+    `wasm_rt_memory_t` campos 0 e 5, `__va_list_tag`. Vira
+    `map2check_wasm_check_access(<índice do campo>, n)`, que não está no `allocation_log` e
+    dispara `FALSE_OVERFLOW` já em `init_globals`.
+  - No `trivial`, os 14 pontos checados são todos campos de struct. Nenhum acesso real à
+    memória linear é checado: `i32_load_default32` e afins leem por `memcpy` a partir de
+    `mem->data + addr`, não por GEP + load.
+- **Consequência:**
+  - No modo WASM, todo programa sai `FALSE`.
+  - O 15/15 da v15 no artigo (`docs/reports/wasm-juliet-validation.csv`) é deste mesmo código
+    e não mede detecção.
+- **O que uma correção precisa:**
+  - checar só endereços derivados de `wasm_rt_memory_t.data`, inclusive os que passam por
+    `memcpy` nas funções `*_load_*`/`*_store_*`;
+  - tratar como válidas a pilha sombra e os segmentos de dados, não só os blocos do
+    `dlmalloc`.
+
+### Modo WASM refeito: checagens da memória linear, runtime e módulos-biblioteca (2026-11-28)
+
+- **Branch:** `fix/wasm-memory-checks`, a partir de `develop` `99ad840f1`. Build em
+  `build_wasm` / `install_wasm`.
+- **O conserto, em seis partes:**
+  1. **Checagem.** `MemoryTrackPass` em `-wasm-mode` já não instrumenta loads e stores.
+     Instrumenta as chamadas aos helpers do wasm2c:
+     - `*_load*`/`*_store*` (com o offset e a largura);
+     - `memory_copy`/`memory_fill`;
+     - as chamadas ao alocador (`malloc`/`dlmalloc`, `calloc`, `realloc`, `aligned_alloc`,
+       `free`), envolvidas por `map2check_wasm_alloc_enter`/`_leave`.
+
+     O runtime (`WasmRuntimeStubs.c`) faz o resto:
+     - guarda a tabela de blocos vivos;
+     - trata como heap tudo dali para cima;
+     - acesso no heap fora de um bloco vivo vira `valid-deref`;
+     - `free` de algo que não é início de bloco vivo vira `valid-free`;
+     - acessos na página nula (os primeiros 1024 bytes, ou 1/16 da pilha) viram
+       `valid-deref`;
+     - durante o próprio alocador, a checagem fica desligada.
+  2. **Instrumentação nativa desligada em `--wasm`.** Ela marcava todo acesso a
+     `mem->data` como deref de bloco não rastreado. É o segundo `FALSE` falso: depois do
+     `OVERFLOW` vinha `FALSE-DEREF` em `load_data`.
+  3. **Runtime:**
+     - **Tabela de funções:** a tabela `funcref` tinha 8 bytes por elemento, mas cada
+       elemento ocupa 32. O `funcref_table_init` estourava em todo módulo com chamada
+       indireta (todo stdio), e o KLEE parava no `instantiate` com "out of bound pointer".
+     - **Reset por execução (`map2check_wasm_reset`):** o modo persistente do AFL++ herdava
+       blocos, a profundidade do alocador e o stdin já consumido da execução anterior. A
+       estabilidade era de 49%, e o `stdin_bad` nunca era achado.
+     - **WASI preview 1 completo.** `fd_read` no fd 0 entrega até 8 bytes não
+       determinísticos ao todo. `proc_exit` chama `map2check_success` e `exit`; antes ele
+       retornava e caía no `unreachable`.
+     - **Traps:**
+       - `OOB` vira `valid-deref`;
+       - `UNREACHABLE` (o `abort()`) poda o caminho, como no nativo;
+       - os demais viram `abort`, uma execução que não prova nada.
+  4. **`-DWASM_RT_USE_MMAP=0`** no código lifted, no wrapper e nos stubs. O padrão do WABT
+     em 64 bits usa guard pages e desliga a checagem de limites; com o `calloc` do runtime,
+     acesso fora da memória virava crash nativo. `WASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1`,
+     porque o contador de profundidade é thread-local e o KLEE 3.1 não implementa
+     `llvm.threadlocal.address` (todo caminho terminava em `.exec.err`). O preço: recursão
+     sem limite não vira trap.
+  5. **Issue #72:**
+     - Módulo sem `_start` (reactor ou `--no-entry`):
+       - roda com `--entry-function f[,g]`, que chama `_initialize` e depois cada
+         exportação, com argumentos não determinísticos;
+       - sem a flag, recusa listando as exportações (exit 1).
+     - `--wasm` com `--check-overflow`, alvo, asserts, memcleanup ou Cover-Branches é
+       recusado (exit 3). Antes, `--wasm` trocava o modo para memtrack em silêncio.
+     - No nativo:
+       - `--entry-function` só era lido dentro do bloco `--wasm`;
+       - agora vale para C, e o `NonDetPass` gera `__map2check_entry_harness__`, que dá a
+         escalares valores não determinísticos e a cada ponteiro um `alloca` do tamanho do
+         tipo apontado (pelo DWARF), com conteúdo não determinístico;
+       - programa sem `main` e sem `--entry-function` é recusado (exit 1), em vez de gastar
+         o orçamento até um `UNKNOWN` por erro de link.
+  6. **Limpeza:** wrapper, `.c`/`.h`/`.ll` do wasm2c e o `.bc` lifted não ficam mais em
+     `/tmp`; antes eram 4 a 5 arquivos por fase.
+- **Testes pontuais** (300 s, `map2check-v9-eval` com 3 GB, todos no `install_wasm`):
+  - `TRUE`: trivial, heap seguro, `calloc`/`realloc`/`strdup`, divisão protegida,
+    `abort()`, `exit(3)`, biblioteca `soma` e biblioteca `init_buf,put`;
+  - `FALSE` (`valid-deref`): heap overflow, overflow guiado por stdin, use-after-free,
+    overflow de `realloc`, NULL, fora da memória e biblioteca `put_bad`;
+  - `FALSE` (`valid-free`): double free;
+  - `UNKNOWN`: o seguro guiado por stdin. O KLEE não esgota um índice simbólico sobre a
+    memória linear de 128 KB, que é um único objeto.
+  - Limitação documentada: overflow que fica dentro da pilha dá `TRUE` (o binário não
+    carrega limites de objetos da pilha ou globais).
+  - Nativo `--entry-function`:
+    - `soma` e `soma_segura` dão `FALSE` com `OVERFLOW` (1 a 2 s);
+    - `mul_segura` com `--memtrack` dá `TRUE`;
+    - sem `main`, recusa com exit 1 em 0 s.
+- **Também corrigido:** `--debug` num `UNKNOWN` sem fonte C (`.bc` ou `--wasm`) dava
+  SIGSEGV depois do veredito. O `generateTestCase` lia o `SourceCodeHelper`, que não
+  existe nesse caso.
+- **Testes:**
+  - `tests/integration/test_wasm_pipeline.sh` reescrito como tabela estrita: 23 casos
+    passam e 1 é limitação documentada (overflow na pilha dá `TRUE`);
+  - novo `tests/integration/test_entry_function.sh` (7/7), incluído no CI;
+  - `test_wasm_entrypoint.sh` passa (3/3);
+  - a lista de regressão do CI inteira passa no `install_wasm` (14 scripts, 155
+    checagens, 0 falhas);
+  - cppcheck C/C++ com as flags do CI: 0 achados;
+  - 15/15 testes unitários.
+- **Corpus Juliet WASM ampliado** (`tests/juliet/wasm/`):
+  - 50 casos, bad e good, ou seja, 100 execuções: os 15 da validação v15 mais 35 sorteados
+    por ordem de sha1 do nome, com cota por CWE (`select_corpus.py`);
+  - entram double free, use-after-free, NULL, free fora do heap e free fora do início
+    (415, 416, 476, 590, 761);
+  - os 100 compilam com wasi-sdk 33;
+  - harness: `run_wasm_juliet.sh` (290 s, como no artigo);
+  - a rodada roda no `install_wasm_j100`, cópia congelada do build sem o harness da #72 nem
+    o conserto do `--debug`, que não afetam programas com `_start`. O diff-fonte fica em
+    `tacas-results/JBCS/wasm-juliet-100.source.diff`.

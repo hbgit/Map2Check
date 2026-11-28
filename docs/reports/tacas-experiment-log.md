@@ -1637,3 +1637,29 @@ braço, com a máquina disputada (o BenchExec avisou de swap).
     `malloc_char_memcpy`) dão bad `FALSE`, good `TRUE`.
 - **Consequência:** como a semântica da checagem mudou, a rodada do artigo é refeita
   inteira no build do commit do PR.
+
+### Juliet WASM, 100 execuções: rodadas finais e localização (2026-11-28)
+
+- **Rodada no `d38ff5a43`** (`tacas-results/JBCS/wasm-juliet-100-final/`):
+  - bad: 41/50 `FALSE` e 9 `TRUE`, sem `UNKNOWN`;
+  - good: 43/50 `TRUE`, **0 `FALSE`** e 7 `UNKNOWN`;
+  - o falso positivo do CWE416 `return_freed_ptr` sumiu;
+  - mediana do `FALSE`: 4 s.
+- **`0cfc68063`:** a violação passa a informar a pilha de funções do módulo, os 10
+  frames mais internos, com nomes da name section. Antes saía `line 0`, função vazia.
+- **Rodada no `0cfc68063`** (`tacas-results/JBCS/wasm-juliet-100-site/`, copiada para
+  `tests/juliet/wasm/results-0cfc68063/`):
+  - os 100 vereditos são idênticos aos do `d38ff5a43`;
+  - **localização:** nas 41 violações de bad, a pilha contém a função `_bad` do caso. Em 32
+    ela é o frame mais interno. Nas outras 9, o frame mais interno é uma rotina chamada a
+    partir dela: `memchr` ×4, `wcscpy` ×2, `wmemchr`, `wcsncpy` e `printStructLine`
+    (`tests/juliet/wasm/sites.py`).
+- **Os 9 `TRUE` de bad:** overflows de pilha (CWE121 `large`/`alloca_memcpy`/
+  `declare_loop`, CWE124 `negative`/`alloca_cpy`, CWE126 `large`/`alloca_memmove`, CWE127
+  `negative`/`declare_ncpy`).
+  - Os 3 CWE121 detectados (`fgets`, `CWE805_int_declare_memmove`, `CWE806_char_alloca_ncat`)
+    saem da pilha: um índice lido de stdin e duas cópias de 100 elementos num buffer de 50.
+- **Os 7 `UNKNOWN` de good:** os 5 `fgets` e os 2 `CWE761 console`. O stdin é simbólico,
+  e um índice simbólico sobre a memória linear de 128 KB (um único objeto para o KLEE)
+  não se esgota em 290 s.
+- **Artigo:** usa estes números (JBCS `feat/campanha-9.0`).

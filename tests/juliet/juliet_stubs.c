@@ -7,7 +7,7 @@
  * Map2Check report UNKNOWN instead of TRUE.
  *
  * These stubs neutralise that I/O so KLEE can exhaust safe programs:
- *   - print*Line are no-ops (the bug, when present, happens *before* the sink);
+ *   - print*Line make no external call; the pointer ones read their data;
  *   - globalReturnsTrueOrFalse() becomes nondeterministic via __VERIFIER_nondet_int
  *     (replaced by Map2Check's NonDetPass and made symbolic by the KLEE backend),
  *     so both branches are explored;
@@ -22,11 +22,11 @@
  *     bug into a trivially safe program. Those variants must be EXCLUDED from
  *     the scope rather than counted as easy true negatives.
  *   - printLine() in the stock io.c does `if (line != NULL) printf("%s\n", ...)`,
- *     i.e. it READS the buffer. As a no-op it stops reading, which can mask an
- *     out-of-bounds READ whose only sink is the print. 1924 CWE121 testcases
- *     call printLine(data); zero do in CWE190/191/369, so this does not affect
- *     the overflow scope — but it must be revisited before buffer-overflow CWEs
- *     enter the baseline.
+ *     i.e. it READS the buffer. The print sinks that take a pointer
+ *     (printLine, printWLine, printStructLine, printBytesLine) still read
+ *     what they would print, without the external call. As no-ops they hid
+ *     every flaw whose only use is the print: 36 of 70 CWE-416 bad programs
+ *     (use after free through printLine/printStructLine) came out TRUE.
  *
  * Link this (instead of io.c) into the Juliet bitcode passed to map2check.
  */
@@ -36,8 +36,16 @@
 
 #define NODISCARD(x) (void)(x)
 
-void printLine(const char *line) { NODISCARD(line); }
-void printWLine(const wchar_t *line) { NODISCARD(line); }
+static volatile unsigned char m2c_sink;
+/* As in io.c, the print sinks read what they print. */
+void printLine(const char *line) {
+  if (line != NULL)
+    while (*line) m2c_sink = (unsigned char)*line++;
+}
+void printWLine(const wchar_t *line) {
+  if (line != NULL)
+    while (*line) m2c_sink = (unsigned char)*line++;
+}
 void printIntLine(int intNumber) { NODISCARD(intNumber); }
 void printShortLine(short shortNumber) { NODISCARD(shortNumber); }
 void printFloatLine(float floatNumber) { NODISCARD(floatNumber); }
@@ -49,10 +57,11 @@ void printWcharLine(wchar_t wideChar) { NODISCARD(wideChar); }
 void printUnsignedLine(unsigned unsignedNumber) { NODISCARD(unsignedNumber); }
 void printHexUnsignedCharLine(unsigned char c) { NODISCARD(c); }
 void printDoubleLine(double doubleNumber) { NODISCARD(doubleNumber); }
-void printStructLine(const twoIntsStruct *s) { NODISCARD(s); }
+void printStructLine(const twoIntsStruct *s) {
+  m2c_sink = (unsigned char)(s->intOne + s->intTwo);
+}
 void printBytesLine(const unsigned char *bytes, size_t numBytes) {
-  NODISCARD(bytes);
-  NODISCARD(numBytes);
+  for (size_t i = 0; i < numBytes; i++) m2c_sink = bytes[i];
 }
 
 size_t decodeHexChars(unsigned char *bytes, size_t numBytes, const char *hex) {

@@ -359,6 +359,7 @@ jobs:
             ghcr.io/hbgit/map2check-dev:latest bash -c '
               bash tests/integration/test_verdict_classifier.sh
               bash tests/integration/test_juliet_sampling.sh
+              bash tests/integration/test_juliet_stubs.sh
               bash tests/integration/test_castle_regression.sh
               bash tests/integration/test_main_argv.sh
               bash tests/integration/test_modes.sh

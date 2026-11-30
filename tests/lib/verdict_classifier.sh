@@ -104,3 +104,29 @@ classify_map2check_verdict() {
 
   echo "UNKNOWN"
 }
+
+# classify_for_cwe <cwe> <vulnerable True|False> <verdict>
+#
+# Scores a verdict of classify_map2check_verdict against the CWE the program
+# was written for. Prints TP FP TN FN TIMEOUT ERROR or UNKNOWN.
+#
+# A FALSE-MEMTRACK is a memory leak, which is the flaw of CWE-401 only.
+# Juliet's programs for the other memory CWEs leak on purpose (the source marks
+# it "POTENTIAL INCIDENTAL - Possible memory leak"), the fixed ones included.
+# Counting every FALSE-* as the flaw scored all 70 fixed CWE-416 programs as
+# false positives, and 37 flawed programs as true positives for a leak rather
+# than their flaw. A leak report ends the analysis, so for those CWEs it counts
+# as no finding.
+classify_for_cwe() {
+  local cwe="$1" vuln="$2" verdict="$3"
+  case "$verdict" in
+    FALSE-MEMTRACK) [ "$cwe" = "401" ] && verdict=FALSE || verdict=TRUE ;;
+    FALSE*) verdict=FALSE ;;
+  esac
+  case "$verdict" in
+    FALSE) [ "$vuln" = "True" ] && echo "TP" || echo "FP" ;;
+    TRUE) [ "$vuln" = "True" ] && echo "FN" || echo "TN" ;;
+    TIMEOUT | ERROR) echo "$verdict" ;;
+    *) echo "UNKNOWN" ;;
+  esac
+}

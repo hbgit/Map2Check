@@ -149,21 +149,13 @@ log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "$LOG"; }
 
 # Verdict classification is shared with the CASTLE runner and covered by
 # tests/integration/test_verdict_classifier.sh — see that file for why
-# "Forcing timeout" is not a timeout signal. Juliet only needs the coarse
-# FALSE/TRUE distinction, so the fine-grained FALSE-* verdicts collapse here.
+# "Forcing timeout" is not a timeout signal. The CSV keeps the fine-grained
+# FALSE-* verdict: classify_for_cwe scores it against the CWE, and a leak
+# (FALSE-MEMTRACK) is the flaw of CWE-401 only.
 # shellcheck source=../lib/verdict_classifier.sh
 . "$SCRIPT_DIR/../lib/verdict_classifier.sh"
 # shellcheck source=../lib/isolated_run.sh
 . "$SCRIPT_DIR/../lib/isolated_run.sh"
-
-classify_verdict() {
-  local verdict
-  verdict=$(classify_map2check_verdict "$1" "${2:-0}" "${3:-0}" "${4:-0}")
-  case "$verdict" in
-    FALSE-*) echo "FALSE" ;;
-    *)       echo "$verdict" ;;
-  esac
-}
 
 PROCESSED=0
 SKIP=0
@@ -246,18 +238,8 @@ for cwe in "${SCOPE_CWES[@]}"; do
         end=$(date +%s%N)
         elapsed=$(python3 -c "print(round(($end - $start) / 1000000000, 1))")
         output=$(cat "$raw")
-        verdict=$(classify_verdict "$output" "$rc" "$elapsed" "$INNER_TIMEOUT")
-        if [ "$verdict" = "FALSE" ]; then
-          [ "$vuln" = "True" ] && cls="TP" || cls="FP"
-        elif [ "$verdict" = "TRUE" ]; then
-          [ "$vuln" = "True" ] && cls="FN" || cls="TN"
-        elif [ "$verdict" = "TIMEOUT" ]; then
-          cls="TIMEOUT"
-        elif [ "$verdict" = "ERROR" ]; then
-          cls="ERROR"
-        else
-          cls="UNKNOWN"
-        fi
+        verdict=$(classify_map2check_verdict "$output" "$rc" "$elapsed" "$INNER_TIMEOUT")
+        cls=$(classify_for_cwe "$cwe" "$vuln" "$verdict")
         echo "$cwe,$rel,$vtag,$vuln,$mode,$verdict,$elapsed,$cls" >> "$CSV"
         log "CWE-$cwe $rel/$vtag => $verdict [$cls] ${elapsed}s"
       )

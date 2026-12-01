@@ -14,6 +14,7 @@
 
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/PassPlugin.h>
+#include <llvm/Support/CommandLine.h>
 
 using llvm::CastInst;
 using llvm::dyn_cast;
@@ -28,7 +29,73 @@ inline Instruction *BBIteratorToInst(BasicBlock::iterator i) {
 }
 }  // namespace
 
+// --model-input: the program's libc input becomes nondeterministic.
+static llvm::cl::opt<bool> ModelInput(
+    "m2c-model-input",
+    llvm::cl::desc("send the program's libc input calls to LibcInputModel.c"),
+    llvm::cl::init(false));
+
+// --input-bound: the bytes of input a run can receive in all, read by
+// LibcInputModel.c from the global map2check_input_max.
+static llvm::cl::opt<unsigned> ModelInputMax(
+    "m2c-model-input-max",
+    llvm::cl::desc("bytes of libc input a run can receive (--model-input)"),
+    llvm::cl::init(4));
+
 namespace {
+
+/** The libc functions --model-input replaces, and the model of each
+ * (map2check_input_<model>, LibcInputModel.c). glibc's headers give some
+ * calls another symbol: fscanf is __isoc99_fscanf, getc may be _IO_getc. */
+struct InputModel {
+  const char *libc;
+  const char *model;
+};
+const InputModel kInputModels[] = {
+    {"fgets", "fgets"},       {"fgetc", "fgetc"},
+    {"getc", "fgetc"},        {"_IO_getc", "fgetc"},
+    {"getc_unlocked", "fgetc"}, {"getchar", "getchar"},
+    {"fread", "fread"},       {"fgetws", "fgetws"},
+    {"fgetwc", "fgetwc"},     {"getwc", "fgetwc"},
+    {"getwchar", "getwchar"}, {"fscanf", "fscanf"},
+    {"__isoc99_fscanf", "fscanf"}, {"scanf", "scanf"},
+    {"__isoc99_scanf", "scanf"},   {"read", "read"},
+    {"recv", "recv"},         {"recvfrom", "recvfrom"},
+    {"connect", "connect"},   {"bind", "bind"},
+    {"listen", "listen"},     {"accept", "accept"},
+    {"fopen", "fopen"},       {"fopen64", "fopen"},
+    {"getenv", "getenv"},     {"secure_getenv", "getenv"},
+};
+
+/** Sends every call of a modelled libc function to its model. The
+ * declaration is what is replaced, so one change reaches every call site; a
+ * function the program defines itself is its own, and stays. */
+void retargetInputCall(Function *callee) {
+  if (!callee->isDeclaration()) return;
+  for (const InputModel &m : kInputModels) {
+    if (callee->getName() != m.libc) continue;
+    const std::string name = std::string("map2check_input_") + m.model;
+    llvm::Module *module = callee->getParent();
+    Function *model = module->getFunction(name);
+    if (model == nullptr) {
+      callee->setName(name);
+    } else if (model->getFunctionType() == callee->getFunctionType()) {
+      // A second libc name for the same model (getc after fgetc).
+      callee->replaceAllUsesWith(model);
+    }
+    return;
+  }
+}
+
+/** Defines map2check_input_max, the input bound LibcInputModel.c reads. */
+void defineInputBound(llvm::Module *module) {
+  if (module->getNamedGlobal("map2check_input_max") != nullptr) return;
+  llvm::Type *int32 = llvm::Type::getInt32Ty(module->getContext());
+  new llvm::GlobalVariable(*module, int32, /*isConstant=*/true,
+                           llvm::GlobalValue::ExternalLinkage,
+                           llvm::ConstantInt::get(int32, ModelInputMax),
+                           "map2check_input_max");
+}
 
 /** Names the benchmarks use for "prune this path", implemented as an abort.
  *
@@ -164,6 +231,10 @@ PreservedAnalyses NonDetPass::run(Function &F,
 
   rewriteAbortCallsToPrune(F);
 
+  if (ModelInput) {
+    defineInputBound(F.getParent());
+  }
+
   this->nonDetFunctions = make_unique<NonDetFunctions>(&F, &F.getContext());
   bool initializedFunctionName = false;
   for (Function::iterator bb = F.begin(), e = F.end(); bb != e; ++bb) {
@@ -201,6 +272,10 @@ void NonDetPass::runOnCallInstruction(CallInst *callInst, LLVMContext *Ctx) {
     if (calleeFunction == NULL) {
       return;
     }
+  }
+
+  if (ModelInput) {
+    retargetInputCall(calleeFunction);
   }
 
   // TODO(rafa.sa.xp@gmail.com): Should not rename __VERIFIER functions

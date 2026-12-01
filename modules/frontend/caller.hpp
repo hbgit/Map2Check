@@ -140,6 +140,17 @@ class Caller {
    * decision the caller makes rather than a default. */
   bool sliceProgram = false;
 
+  /** The program's libc input is nondeterministic (--model-input).
+   *
+   * NonDetPass sends the program's calls to fgets, fscanf, read, recv,
+   * getenv, fopen, connect, accept, ... to LibcInputModel.c, which answers
+   * them with map2check_non_det_* values. Off by default: the SV-COMP and
+   * Test-Comp programs take their input only from __VERIFIER_nondet_*, and a
+   * test vector holding values for other calls would not replay there. */
+  bool modelInput = false;
+  /** The bytes of input a run can receive in all (--input-bound). */
+  unsigned inputBound = 4;
+
   /** Runs sbt-slicer over the compiled (not yet instrumented) bitcode.
    *
    * `criteria` are the primary slicing criteria (the target function, or the

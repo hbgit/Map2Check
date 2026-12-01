@@ -1169,6 +1169,10 @@ int Caller::callPass(std::string target_function, bool sv_comp) {
   Map2Check::Log::Info("Adding nondet pass");
   transformCommand << " -tailcallopt";
   transformCommand << " -load-pass-plugin=" << nonDetPlugin << getLibSuffix();
+  if (this->modelInput) {
+    transformCommand << " -m2c-model-input"
+                     << " -m2c-model-input-max=" << this->inputBound;
+  }
 
   // Build the passes pipeline
   std::ostringstream passesArg;
@@ -1338,6 +1342,9 @@ void Caller::linkLLVM() {
 
   if (this->wasmMode) {
     linkCommand << " ${MAP2CHECK_PATH}/lib/WasmRuntimeStubs.bc";
+  }
+  if (this->modelInput) {
+    linkCommand << " ${MAP2CHECK_PATH}/lib/LibcInputModel.bc";
   }
 
   witnessCommand.str("");

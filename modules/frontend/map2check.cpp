@@ -465,6 +465,8 @@ struct map2check_args {
   // phase that follows; -1: the fixed hybrid's rule (the first phase only).
   int feedsKlee = -1;
   bool sliceProgram = false;
+  bool modelInput = false;
+  unsigned inputBound = 4;
   std::string testSuiteDir = "test-suite";
   std::string propertyFile;
   std::string architecture = "64bit";
@@ -649,6 +651,8 @@ int map2check_execution(map2check_args args) {
   caller->engineWindow = args.engineWindow;
   caller->stagnationLimit = args.stagnationLimit;
   caller->sliceProgram = args.sliceProgram;
+  caller->modelInput = args.modelInput && !args.wasmMode;
+  caller->inputBound = args.inputBound;
   caller->setTimeout(args.timeout);
   caller->entryFunction = args.entryFunction;
   caller->wasmMode = args.wasmMode;
@@ -963,6 +967,15 @@ z3 (Z3 is default), btor (Boolector), and yices2 (Yices))")
          "the assertions (--check-asserts) or the runtime checks (--memtrack, "
          "--memcleanup-property, --check-overflow) before analysing it; needs "
          "sbt-slicer")
+        ("model-input",
+         "\tthe program's input from libc (fgets, fscanf, fread, read, recv, "
+         "getenv, ...) is nondeterministic, as are the files and peers it "
+         "comes from: without it, stdin is empty and the environment unset. "
+         "Not for SV-COMP or Test-Comp, whose programs read only "
+         "__VERIFIER_nondet_*")
+        ("input-bound", po::value<unsigned>(),
+         "\twith --model-input: the bytes of input a run can receive in all "
+         "(default 4). A TRUE holds for inputs up to this size")
         ("alternate-engines",
          "\tthe default hybrid (needs --timeout): the fuzzer and KLEE take "
          "turns, each stopped once it stops finding coverage, with windows "
@@ -1085,6 +1098,12 @@ z3 (Z3 is default), btor (Boolector), and yices2 (Yices))")
     }
     if (vm.count("slice")) {
       args.sliceProgram = true;
+    }
+    if (vm.count("model-input")) {
+      args.modelInput = true;
+    }
+    if (vm.count("input-bound")) {
+      args.inputBound = vm["input-bound"].as<unsigned>();
     }
     if (vm.count("seed-exchange")) {
       args.seedExchange = true;

@@ -371,6 +371,7 @@ jobs:
               bash tests/integration/test_fuzzer_pruned_corpus.sh
               bash tests/integration/test_exit_codes.sh
               bash tests/integration/test_cwe_mode_mapping.sh
+              bash tests/integration/test_model_input.sh
             '
 
   # ===========================================================

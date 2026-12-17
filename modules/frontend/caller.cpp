@@ -308,27 +308,33 @@ std::string lastLines(const std::string &path, size_t count) {
 }
 }  // namespace
 
-int Caller::runKleeWatched(const std::string &command) {
+int Caller::runEngineWatched(const std::string &command,
+                             const std::string &pidFile,
+                             const std::string &engineName,
+                             bool watchStagnation) {
   this->stoppedOnStagnation = false;
   this->stoppedForMemory = false;
-  // Two reasons to stop KLEE before its own deadline: no new coverage
-  // (needs the SQLite stats) and the run's memory, read from the cgroup
-  // BenchExec limits. Neither available: KLEE runs unwatched, as before.
+  // Two reasons to stop an engine before its own deadline: no new coverage
+  // (needs the SQLite stats, KLEE only) and the run's memory, read from the
+  // cgroup BenchExec limits. Neither available: the engine runs unwatched,
+  // as before.
   const std::string &cgroup = runCgroup();
   const long long limitMB = runLimitMB();
 #ifdef MAP2CHECK_HAVE_SQLITE
-  const bool watchCoverage = this->stagnationLimit > 0;
+  watchStagnation = watchStagnation && this->stagnationLimit > 0;
 #else
-  const bool watchCoverage = false;
+  watchStagnation = false;
 #endif
-  if (!watchCoverage && limitMB <= 0) return system(command.c_str());
+  if (!watchStagnation && limitMB <= 0) return system(command.c_str());
 
   // The shell's pid becomes the pid of `timeout` through exec, and `timeout`
-  // forwards a SIGINT to KLEE -- whose handler halts the search cleanly and
-  // writes the tests of the states it finished.
+  // forwards a SIGINT to the engine -- whose handler halts the search cleanly
+  // and writes the work of the states it finished. `env` is what makes the
+  // exec work for a command that starts with VAR=value prefixes (the fuzzer's
+  // AFL_* settings): dash's built-in `exec` rejects those, `env` does not.
   std::error_code error;
-  std::filesystem::remove("klee.pid", error);
-  const std::string wrapped = "echo $$ > klee.pid; exec " + command;
+  std::filesystem::remove(pidFile, error);
+  const std::string wrapped = "echo $$ > " + pidFile + "; exec env " + command;
   std::atomic<bool> done{false};
   int result = 0;
   std::thread runner([&wrapped, &done, &result] {
@@ -336,45 +342,47 @@ int Caller::runKleeWatched(const std::string &command) {
     done = true;
   });
 
-  // To KLEE itself, the child of `timeout`: signalled, `timeout` forwards
-  // to the child AND its process group, KLEE gets two SIGINTs, and the
-  // second one exits before the halt dump of the live states is written.
-  auto signalKlee = [](int signal) {
+  // To the engine itself, the child of `timeout`: signalled, `timeout`
+  // forwards to the child AND its process group, the engine gets two SIGINTs,
+  // and the second one exits before the halt dump of the live states is
+  // written.
+  auto signalEngine = [&pidFile](int signal) {
     pid_t pid = 0;
-    std::ifstream("klee.pid") >> pid;
-    pid_t klee = 0;
+    std::ifstream(pidFile) >> pid;
+    pid_t engine = 0;
     if (pid > 0) {
       std::ifstream children("/proc/" + std::to_string(pid) + "/task/" +
                              std::to_string(pid) + "/children");
-      children >> klee;
+      children >> engine;
     }
-    if (klee > 0) {
-      kill(klee, signal);
+    if (engine > 0) {
+      kill(engine, signal);
     } else if (pid > 0) {
       kill(pid, signal);
     }
   };
-  // What the whole run uses now -- KLEE, the frontend and every file in the
-  // tmpfs -- against the limit BenchExec kills the whole run at.
+  // What the whole run uses now -- the engine, the frontend and every file in
+  // the tmpfs -- against the limit BenchExec kills the whole run at.
   auto memoryNow = [&cgroup, limitMB]() {
     if (limitMB <= 0 || cgroup.empty()) return Map2Check::MemoryAction::None;
     return Map2Check::memoryAction(
         Map2Check::readCgroupBytes(cgroup + "/memory.current"), limitMB);
   };
   auto killForMemory = [&]() {
-    signalKlee(SIGKILL);
+    signalEngine(SIGKILL);
     this->stoppedForMemory = true;
-    Map2Check::Log::Warning(
-        "KLEE killed: the run reached 92% of its memory limit (" +
-        std::to_string(limitMB) + " MB)");
+    Map2Check::Log::Warning(engineName +
+                            " killed: the run reached 92% of its memory "
+                            "limit (" +
+                            std::to_string(limitMB) + " MB)");
   };
 
   Map2Check::CoverageWatch watch(this->stagnationLimit);
   const auto started = std::chrono::steady_clock::now();
   const std::string stats = std::string(Map2Check::kleeOutputDir) + "/run.stats";
   while (!done) {
-    // Memory is read every half second: KLEE's seeding loop can add
-    // hundreds of MB in a second, and it never checks --max-memory itself.
+    // Memory is read every half second: KLEE's seeding loop can add hundreds
+    // of MB in a second, and it never checks --max-memory itself.
     Map2Check::MemoryAction memory = Map2Check::MemoryAction::None;
     for (int tick = 0; tick < 4 && !done; ++tick) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -388,7 +396,7 @@ int Caller::runKleeWatched(const std::string &command) {
     }
     bool stagnated = false;
     if (memory == Map2Check::MemoryAction::None) {
-      if (!watchCoverage) continue;
+      if (!watchStagnation) continue;
       const double now = std::chrono::duration<double>(
                              std::chrono::steady_clock::now() - started)
                              .count();
@@ -396,25 +404,27 @@ int Caller::runKleeWatched(const std::string &command) {
       if (!stagnated) continue;
     }
 
-    signalKlee(SIGINT);
+    signalEngine(SIGINT);
     if (stagnated) {
       this->stoppedOnStagnation = true;
-      Map2Check::Log::Warning("KLEE stagnated: no new coverage for " +
+      Map2Check::Log::Warning(engineName +
+                              " stagnated: no new coverage for " +
                               std::to_string(this->stagnationLimit) +
                               " s -- stopping it");
     } else {
       this->stoppedForMemory = true;
-      Map2Check::Log::Warning(
-          "KLEE halted: the run reached 80% of its memory limit (" +
-          std::to_string(limitMB) + " MB)");
+      Map2Check::Log::Warning(engineName +
+                              " halted: the run reached 80% of its memory "
+                              "limit (" +
+                              std::to_string(limitMB) + " MB)");
     }
-    // A KLEE blocked inside a native external call (Juliet's fscanf variants:
-    // __isoc99_fscanf handed a uClibc FILE*) never looks at the interrupt
-    // flag -- nor at its own --max-time -- and used to hold the rest of its
-    // window until timeout's SIGKILL. Not stopped within the grace, it is
-    // killed now and the time goes to the next phase. Nothing is lost: a run
-    // that stagnated is already counted incomplete. Writing the tests of the
-    // live states takes memory too: past 92% it is killed at once.
+    // An engine blocked inside a native external call (Juliet's fscanf
+    // variants: __isoc99_fscanf handed a uClibc FILE*) never looks at the
+    // interrupt flag -- nor at its own --max-time -- and used to hold the rest
+    // of its window until timeout's SIGKILL. Not stopped within the grace, it
+    // is killed now and the time goes to the next phase. Nothing is lost: a
+    // run that stagnated is already counted incomplete. Writing the work of
+    // the live states takes memory too: past 92% it is killed at once.
     constexpr int kInterruptGraceSeconds = 10;
     bool killed = false;
     for (int tick = 0; tick < 2 * kInterruptGraceSeconds && !done; ++tick) {
@@ -426,16 +436,21 @@ int Caller::runKleeWatched(const std::string &command) {
       }
     }
     if (!done && !killed) {
-      signalKlee(SIGKILL);
-      Map2Check::Log::Warning(
-          "KLEE did not stop within " +
-          std::to_string(kInterruptGraceSeconds) +
-          " s of the interrupt (blocked in an external call?) -- killed it");
+      signalEngine(SIGKILL);
+      Map2Check::Log::Warning(engineName + " did not stop within " +
+                              std::to_string(kInterruptGraceSeconds) +
+                              " s of the interrupt (blocked in an external "
+                              "call?) -- killed it");
     }
     break;
   }
   runner.join();
   return result;
+}
+
+int Caller::runKleeWatched(const std::string &command) {
+  return runEngineWatched(command, "klee.pid", "KLEE",
+                          /*watchStagnation=*/true);
 }
 
 bool Caller::replayKleeVectorsForViolation() {
@@ -1785,7 +1800,12 @@ void Caller::executeAnalysis(std::string solvername) {
               << " > fuzzer.output 2>&1";
 
       const auto engineStarted = std::chrono::steady_clock::now();
-      int result = system(command.str().c_str());
+      // Like KLEE, the fuzzer runs under the cgroup memory watch: afl-fuzz's
+      // `-m` caps only the target, not the fuzzer, its queue in the tmpfs or
+      // the whole run BenchExec measures -- and Test-Comp 2027 ended 146 runs
+      // OUT OF MEMORY right after a fuzzer phase.
+      int result = runEngineWatched(command.str(), "afl.pid", "AFL++",
+                                    /*watchStagnation=*/false);
       // No target outlives its fuzzer (see killLeftoverTargets).
       if (const unsigned leftover = killLeftoverTargets(
               {programHash + "-fuzzed.out", programHash + "-cmplog.out"})) {

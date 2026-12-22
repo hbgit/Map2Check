@@ -139,6 +139,35 @@ check "VERIFICATION SUCCEEDED"      TRUE  "VERIFICATION SUCCEEDED" 0 1 60
 check "verdict wins over budget exhaustion" \
     TRUE "VERIFICATION SUCCEEDED" 0 60 60
 
+# --- Scoring against the CWE (classify_for_cwe) -------------------------------
+# Juliet's programs for the memory CWEs leak on purpose, the fixed ones too.
+# Counting the leak as the flaw scored all 70 fixed CWE-416 programs FP.
+score() {
+    local name="$1" expect="$2" cwe="$3" vuln="$4" verdict="$5" got
+    got=$(classify_for_cwe "$cwe" "$vuln" "$verdict")
+    if [ "$got" = "$expect" ]; then
+        echo "  PASS $name"
+        PASSED=$((PASSED+1))
+    else
+        echo "  FAIL $name: expected $expect, got $got"
+        FAILED=$((FAILED+1))
+    fi
+}
+score "leak in a fixed CWE-416 program is TN"   TN 416 False FALSE-MEMTRACK
+score "leak in a flawed CWE-416 program is FN"  FN 416 True  FALSE-MEMTRACK
+score "leak is the flaw of CWE-401"             TP 401 True  FALSE-MEMTRACK
+score "leak report on a fixed CWE-401 is FP"    FP 401 False FALSE-MEMTRACK
+score "deref in a flawed CWE-416 program is TP" TP 416 True  FALSE-DEREF
+score "deref in a fixed CWE-122 program is FP"  FP 122 False FALSE-DEREF
+score "free error in CWE-415 is TP"             TP 415 True  FALSE-FREE
+score "overflow in CWE-190 is TP"               TP 190 True  FALSE-OVERFLOW
+score "memcleanup in CWE-401 is TP"             TP 401 True  FALSE-MEMCLEANUP
+score "generic FALSE is a finding"              FP 476 False FALSE
+score "TRUE on a flawed program is FN"          FN 121 True  TRUE
+score "TIMEOUT stays TIMEOUT"                   TIMEOUT 121 True TIMEOUT
+score "ERROR stays ERROR"                       ERROR 121 False ERROR
+score "UNKNOWN stays UNKNOWN"                   UNKNOWN 121 True UNKNOWN
+
 echo "============================================================"
 echo "Results: $PASSED passed, $FAILED failed"
 echo "============================================================"

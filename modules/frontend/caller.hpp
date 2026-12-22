@@ -275,9 +275,17 @@ class Caller {
   /** Applies MAP2CHECK_SLICE_CLEANUP to a fresh slice, in place; on failure
    * the slice is kept as the slicer wrote it. */
   void cleanUpSlice(const std::string& slice);
-  /** Runs the KLEE command, stopping it (SIGINT) once it stagnates for
-   * stagnationLimit seconds; plain system() when the limit is 0 or the build
-   * has no SQLite to read KLEE's stats with. Returns system()'s status. */
+  /** Runs a `timeout`-wrapped engine while watching the run's cgroup memory:
+   * stops it (SIGINT, graceful) at 80% of the limit and kills it (SIGKILL) at
+   * 92%. The wrapping shell writes its pid to `pidFile` before exec'ing
+   * `timeout`, whose child is the engine. When `watchStagnation` is set the
+   * engine is additionally stopped once it stagnates (KLEE's run.stats).
+   * Falls back to plain system() when the limit is unknown and nothing is
+   * watched. Returns system()'s status. */
+  int runEngineWatched(const std::string& command, const std::string& pidFile,
+                       const std::string& engineName, bool watchStagnation);
+  /** runEngineWatched for KLEE: memory watch plus the run.stats stagnation
+   * watch. */
   int runKleeWatched(const std::string& command);
   /** Runs KLEE's vectors natively through the fuzzer's witness binary (from
    * the build cache), each completed with zeros past its end; true when one

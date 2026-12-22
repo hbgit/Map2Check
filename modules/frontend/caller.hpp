@@ -14,6 +14,8 @@
 
 #include <filesystem>
 
+#include "wasm_lifter.hpp"
+
 namespace Map2Check {
 
 /** Map2Check verification modes */
@@ -111,10 +113,19 @@ class Caller {
    *  (for REACHABILITY mode)
    *  @param target_function Function to be verified
    *  @param sv_comp boolean representing if should use sv-comp rules */
+  /** Whether the compiled program defines `name` (a body, not only a
+   *  declaration). True when the IR cannot be read: the check is there to
+   *  explain a failure, not to cause one. */
+  bool definesFunction(const std::string& name);
   int callPass(std::string target_function = "", bool sv_comp = false);
 
   std::string entryFunction = "main";
   bool wasmMode = false;
+  /** A C program without main() analysed from --entry-function: NonDetPass
+   *  builds __map2check_entry_harness__ calling this function with
+   *  nondeterministic arguments, and the harness is the entry function of
+   *  the other passes (issue #72). Empty otherwise. */
+  std::string harnessTarget;
 
   /** Link functions called after executing the passes */
   void linkLLVM();
@@ -232,8 +243,9 @@ class Caller {
   void useBTree() { this->dataStructure = DataStructure::BTree; }
 
   /** Generate wasm wrapper bitcode for KLEE compatibility */
-  static std::string generateWasmWrapperStatic(const std::string& wasmOutHeaderPath,
-                                               const std::string& entryPointName);
+  static std::string generateWasmWrapperStatic(
+      const std::string& wasmOutHeaderPath, const WasmModuleInterface& iface,
+      const std::vector<const WasmExport*>& calls);
 
   bool isTimeout() { return gotTimeout; }
   bool isVerified() { return witnessVerified; }

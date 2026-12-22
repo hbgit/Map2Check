@@ -152,6 +152,15 @@ void CounterExample::processListLog() {
 }
 
 void CounterExample::generateTestCase() {
+  // The testcase is the C source with the nondet functions replaced: there
+  // is none for an LLVM IR or a --wasm input (no_source), and reading the
+  // missing helper crashed map2check -- after printing its verdict, so a
+  // --debug run of a lifted module that came back UNKNOWN died with SIGSEGV.
+  if (this->noSource || !this->sourceCodeHelper) {
+    Log::Info("no C source to build a testcase from (LLVM IR or --wasm "
+              "input) -- skipped");
+    return;
+  }
   std::string file = this->sourceCodeHelper->getFilePath();
   std::string testcase = file + ".testcase";
 

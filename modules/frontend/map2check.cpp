@@ -588,19 +588,88 @@ int map2check_execution(map2check_args args) {
       }
     }
     lifterCfg.keepIntermediate = true;
+    for (const std::string& flag : Map2Check::wasmRtCompileFlags()) {
+      lifterCfg.extraClangFlags.push_back(flag);
+    }
     Map2Check::WasmLifter lifter(lifterCfg);
     Map2Check::WasmLifterResult result = lifter.lift(args.inputFile);
+    const Map2Check::WasmModuleInterface iface =
+        Map2Check::parseWasmHeader(result.headerPath);
+
+    // What main() runs. A command module (wasi-sdk's default) has _start,
+    // which runs the C main. A library -- a reactor (-mexec-model=reactor)
+    // or a module linked with --no-entry -- has none: the functions to
+    // analyse are the exports named with --entry-function f[,g...], called in
+    // that order with unconstrained arguments, after the module's own
+    // initializer (_initialize, or __wasm_call_ctors when it is exported
+    // instead). Issue #72: such a module used to be lifted with a made-up
+    // entry point (w2c__start), and the run ended UNKNOWN with nothing called.
+    std::vector<const Map2Check::WasmExport*> calls;
+    auto listExports = [&iface]() {
+      std::string names;
+      unsigned shown = 0;
+      for (const Map2Check::WasmExport& e : iface.functions) {
+        if (e.name.empty() || e.name[0] == '_') continue;
+        if (shown++ == 30) {
+          names += ", ...";
+          break;
+        }
+        names += (names.empty() ? "" : ", ") + e.name;
+      }
+      return names.empty() ? std::string("(none)") : names;
+    };
+    if (args.entryFunction != "main") {
+      if (const Map2Check::WasmExport* init = iface.find("_initialize")) {
+        calls.push_back(init);
+      } else if (const Map2Check::WasmExport* ctors =
+                     iface.find("__wasm_call_ctors")) {
+        calls.push_back(ctors);
+      }
+      std::stringstream names(args.entryFunction);
+      std::string name;
+      while (std::getline(names, name, ',')) {
+        const Map2Check::WasmExport* e = iface.find(name);
+        if (e == nullptr) {
+          Map2Check::Log::Error("--entry-function: the module exports no "
+                                "function '" + name + "'. Exported functions: " +
+                                listExports());
+          return ERROR_IN_COMMAND_LINE;
+        }
+        calls.push_back(e);
+      }
+    } else if (const Map2Check::WasmExport* start = iface.find("_start")) {
+      calls.push_back(start);
+    } else {
+      Map2Check::Log::Error(
+          "the module has no _start: it is a library (reactor or --no-entry) "
+          "module, and there is no main() to run. Name the exported "
+          "function(s) to analyse with --entry-function f[,g...]; each is "
+          "called with unconstrained arguments. Exported functions: " +
+          listExports());
+      return ERROR_IN_COMMAND_LINE;
+    }
+
     args.inputFile = result.bitcodePath;
-    args.entryFunction = result.entryPointName;
     // Generate wrapper that provides main() → calls wasm entry point properly
     std::string wrapperBc = Map2Check::Caller::generateWasmWrapperStatic(
-        result.headerPath, result.entryPointName);
+        result.headerPath, iface, calls);
     // Link wrapper with lifted bitcode
     std::ostringstream linkCmd;
     linkCmd << Map2Check::llvmLinkBinary << " "
             << result.bitcodePath << " " << wrapperBc
             << " -o " << result.bitcodePath;
-    system(linkCmd.str().c_str());
+    const int linked = system(linkCmd.str().c_str());
+    // The wrapper and wasm2c's C output are no longer needed; left in /tmp
+    // they piled up, several per phase of every run.
+    std::error_code ignored;
+    fs::remove(wrapperBc, ignored);
+    if (!result.cSourcePath.empty()) fs::remove(result.cSourcePath, ignored);
+    if (!result.headerPath.empty()) fs::remove(result.headerPath, ignored);
+    if (linked != 0) {
+      throw Map2Check::WasmLifterError(
+          "could not link the generated main() with the lifted module (" +
+          linkCmd.str() + ")");
+    }
     args.entryFunction = "main";
     is_llvmir_in = true;
   }
@@ -651,6 +720,17 @@ int map2check_execution(map2check_args args) {
   caller->sliceProgram = args.sliceProgram;
   caller->setTimeout(args.timeout);
   caller->entryFunction = args.entryFunction;
+  // A C (or LLVM IR) program analysed from a function other than main: the
+  // function's parameters come from a generated harness, not from main's
+  // argc/argv (issue #72; --wasm builds its own main() above). Without it the
+  // function was renamed to __map2check_main__ and called as
+  // __map2check_main__(argc, argv): `soma(int a, int b)` ran once on argc and
+  // a pointer, nothing nondeterministic, and a library without main() did
+  // not even link.
+  if (!args.wasmMode && args.entryFunction != "main") {
+    caller->harnessTarget = args.entryFunction;
+    caller->entryFunction = "__map2check_entry_harness__";
+  }
   caller->wasmMode = args.wasmMode;
 
   // Availability was settled in main(), which refuses the run outright when
@@ -703,6 +783,29 @@ int map2check_execution(map2check_args args) {
             "properties only: there is no criterion to slice towards when the "
             "goal is branch coverage. Analysing the whole program.");
       }
+    }
+  }
+
+  // A program with nothing to start from: no main(), or no function by the
+  // name --entry-function gave. It used to run its whole budget and end
+  // UNKNOWN on a link error ("undefined reference to __map2check_main__"),
+  // indistinguishable from a program the tool could not decide (issue #72).
+  if (!args.wasmMode) {
+    const std::string entry =
+        caller->harnessTarget.empty() ? "main" : caller->harnessTarget;
+    if (!caller->definesFunction(entry)) {
+      if (entry == "main") {
+        Map2Check::Log::Error(
+            "the program defines no main(). To analyse a library, name the "
+            "function to start from with --entry-function f: it is called "
+            "with unconstrained arguments (pointers get one fresh object of "
+            "the pointee's type).");
+      } else {
+        Map2Check::Log::Error("--entry-function: the program defines no "
+                              "function '" + entry + "'.");
+      }
+      if (!args.debugMode) caller->cleanGarbage();
+      return ERROR_IN_COMMAND_LINE;
     }
   }
 
@@ -913,6 +1016,11 @@ int map2check_execution(map2check_args args) {
   } else {
     Map2Check::Log::Debug("Removing temp files");
     caller->cleanGarbage();
+    // The lifted module (/tmp/m2c_wasm_*.bc), lifted again by every phase.
+    if (args.wasmMode) {
+      std::error_code ignored;
+      fs::remove(args.inputFile, ignored);
+    }
   }
 
   if (args.expectedResult != "") {
@@ -1065,10 +1173,13 @@ z3 (Z3 is default), btor (Boolector), and yices2 (Yices))")
     if (vm.count("add-invariants")) {
       args.invCrabLlvm = true;
     }
+    // Read for every input, not only --wasm: it was parsed inside the block
+    // below, and a C program analysed with --entry-function ran from main()
+    // all the same (issue #72).
+    args.entryFunction = vm["entry-function"].as<std::string>();
     if (vm.count("wasm")) {
       args.wasmMode = true;
       args.mode = Map2Check::Map2CheckMode::MEMTRACK_MODE;
-      args.entryFunction = vm["entry-function"].as<std::string>();
     }
 
     if (vm.count("print-counter")) {
@@ -1177,6 +1288,26 @@ z3 (Z3 is default), btor (Boolector), and yices2 (Yices))")
     // this used to be, and on a BenchExec cluster it disappears into the run
     // log -- which is how --add-invariants stayed dead and unnoticed through
     // an entire baseline (issue #54).
+    // --wasm checks memory safety and nothing else: the runtime checks the
+    // linear memory (WasmRuntimeStubs.c), and wasm2c lowers i32/i64
+    // arithmetic to unsigned C, so the signedness --check-overflow needs is
+    // gone; reach_error/__VERIFIER_assert/leak checks are not wired for
+    // lifted code either. Until 9.x --wasm switched the mode to --memtrack
+    // without a word, and `--wasm --check-overflow` answered a memory-safety
+    // question it had not been asked (issue #72).
+    if (args.wasmMode &&
+        (vm.count("check-overflow") || vm.count("target-function") ||
+         vm.count("check-asserts") || vm.count("memcleanup-property") ||
+         vm.count("cover-branches"))) {
+      Map2Check::Log::Error(
+          "--wasm supports --memtrack only: wasm2c lowers integer arithmetic "
+          "to unsigned C (no signed overflow to check), and reachability, "
+          "assertions, memory cleanup and Cover-Branches are not available "
+          "for lifted modules. Refusing to continue rather than checking something "
+          "other than what was asked.");
+      return ERROR_UNAVAILABLE_CAPABILITY;
+    }
+
     if (args.invCrabLlvm && !invariantGeneratorAvailable()) {
       Map2Check::Log::Error(
           "--add-invariants was requested but no invariant generator is "

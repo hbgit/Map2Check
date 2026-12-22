@@ -11,9 +11,25 @@
 #include "NonDetPass.hpp"
 
 #include <memory>
+#include <string>
+#include <vector>
 
+#include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/Module.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/PassPlugin.h>
+#include <llvm/Support/CommandLine.h>
+
+/* The function to analyse when the program has no main() of its own (issue
+ * #72: a library, `--entry-function soma`). NonDetPass builds a harness that
+ * calls it with unconstrained arguments, and the frontend makes the harness
+ * the entry function of the other passes (Caller::callPass). */
+static llvm::cl::opt<std::string> HarnessTarget(
+    "m2c-harness-target",
+    llvm::cl::desc("Build " "__map2check_entry_harness__ calling this function "
+                   "with nondeterministic arguments"),
+    llvm::cl::init(""));
 
 using llvm::CastInst;
 using llvm::dyn_cast;
@@ -152,10 +168,117 @@ unsigned rewriteAbortCallsToPrune(Function &F) {
   return aborts.size();
 }
 
+/* The size in bytes of the object a pointer parameter points to, from the
+ * function's debug info: parameter `index` (0-based) of `F`. 0 when the
+ * debug info says nothing (no -g, void *, an incomplete type). */
+uint64_t pointeeSize(const Function &F, unsigned index) {
+  const llvm::DISubprogram *sp = F.getSubprogram();
+  if (sp == nullptr || sp->getType() == nullptr) return 0;
+  llvm::DITypeRefArray types = sp->getType()->getTypeArray();
+  if (index + 1 >= types.size()) return 0;  // [0] is the return type
+  const llvm::DIType *type = types[index + 1];
+  auto strip = [](const llvm::DIType *t) {
+    while (const auto *d = llvm::dyn_cast_or_null<llvm::DIDerivedType>(t)) {
+      const unsigned tag = d->getTag();
+      if (tag != llvm::dwarf::DW_TAG_typedef &&
+          tag != llvm::dwarf::DW_TAG_const_type &&
+          tag != llvm::dwarf::DW_TAG_volatile_type &&
+          tag != llvm::dwarf::DW_TAG_restrict_type)
+        break;
+      t = d->getBaseType();
+    }
+    return t;
+  };
+  type = strip(type);
+  const auto *pointer = llvm::dyn_cast_or_null<llvm::DIDerivedType>(type);
+  if (pointer == nullptr ||
+      pointer->getTag() != llvm::dwarf::DW_TAG_pointer_type)
+    return 0;
+  const llvm::DIType *pointee = strip(pointer->getBaseType());
+  if (pointee == nullptr) return 0;
+  return pointee->getSizeInBits() / 8;
+}
+
+/* Builds `int __map2check_entry_harness__(void)`, which calls `target` once
+ * with unconstrained arguments -- an arbitrary caller:
+ *   - integers, bool, float and double: __VERIFIER_nondet_* of that width,
+ *     modelled below like any other nondet call;
+ *   - a pointer: the address of a fresh object of the pointee's size (from
+ *     the debug info; 8 bytes when it has none), with nondeterministic
+ *     contents (__VERIFIER_nondet_memory). An alloca, not a malloc: the
+ *     harness's own objects must not read as leaks. One object per pointer,
+ *     so a function that indexes past it is flagged -- the caller is assumed
+ *     to pass a pointer to one object, not to an array;
+ *   - a byval aggregate: the same, of the aggregate's type.
+ * Returns false, and builds nothing, for a parameter it cannot model. */
+bool buildEntryHarness(Function &target) {
+  llvm::Module *M = target.getParent();
+  LLVMContext &ctx = M->getContext();
+  llvm::Type *i32 = llvm::Type::getInt32Ty(ctx);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+  llvm::Type *ptr = llvm::PointerType::get(ctx, 0);
+  const llvm::DataLayout &DL = M->getDataLayout();
+  if (M->getFunction("__map2check_entry_harness__") != nullptr) return true;
+
+  Function *harness = Function::Create(
+      llvm::FunctionType::get(i32, false), llvm::GlobalValue::ExternalLinkage,
+      "__map2check_entry_harness__", M);
+  BasicBlock *entry = BasicBlock::Create(ctx, "entry", harness);
+  IRBuilder<> builder(entry);
+  llvm::FunctionCallee fillMemory = M->getOrInsertFunction(
+      "__VERIFIER_nondet_memory", llvm::Type::getVoidTy(ctx), ptr, i64);
+
+  std::vector<Value *> args;
+  for (llvm::Argument &arg : target.args()) {
+    llvm::Type *type = arg.getType();
+    const char *nondet = nullptr;
+    if (type->isIntegerTy(1)) nondet = "__VERIFIER_nondet_bool";
+    else if (type->isIntegerTy(8)) nondet = "__VERIFIER_nondet_char";
+    else if (type->isIntegerTy(16)) nondet = "__VERIFIER_nondet_short";
+    else if (type->isIntegerTy(32)) nondet = "__VERIFIER_nondet_int";
+    else if (type->isIntegerTy(64)) nondet = "__VERIFIER_nondet_long";
+    else if (type->isFloatTy()) nondet = "__VERIFIER_nondet_float";
+    else if (type->isDoubleTy()) nondet = "__VERIFIER_nondet_double";
+    if (nondet != nullptr) {
+      llvm::FunctionCallee f = M->getOrInsertFunction(nondet, type);
+      args.push_back(builder.CreateCall(f));
+      continue;
+    }
+    if (type->isPointerTy()) {
+      llvm::Type *object = arg.getParamByValType();
+      uint64_t size = object != nullptr ? DL.getTypeAllocSize(object)
+                                        : pointeeSize(target, arg.getArgNo());
+      if (size == 0) size = 8;
+      Value *slot = builder.CreateAlloca(llvm::ArrayType::get(
+          llvm::Type::getInt8Ty(ctx), size));
+      builder.CreateCall(fillMemory, {slot, llvm::ConstantInt::get(i64, size)});
+      args.push_back(slot);
+      continue;
+    }
+    llvm::errs() << "[map2check] cannot build a harness for " << target.getName()
+                 << ": parameter " << arg.getArgNo() << " has a type it does "
+                 << "not model\n";
+    harness->eraseFromParent();
+    return false;
+  }
+  builder.CreateCall(target.getFunctionType(), &target, args);
+  builder.CreateRet(llvm::ConstantInt::get(i32, 0));
+  llvm::errs() << "[map2check] entry harness: " << target.getName() << " with "
+               << args.size() << " nondeterministic argument(s)\n";
+  return true;
+}
+
 }  // namespace
 
 PreservedAnalyses NonDetPass::run(Function &F,
                                   llvm::FunctionAnalysisManager &AM) {
+  // Appended to the module, so the pass manager reaches it after F, and every
+  // pass of the pipeline runs on it like on any other function.
+  if (!HarnessTarget.empty() && F.getName() == HarnessTarget &&
+      !F.isDeclaration()) {
+    buildEntryHarness(F);
+  }
+
   // Before anything else: this replaces the whole body, so instrumenting the
   // old one first would be work thrown away.
   if (rewriteAssumeToPrune(F)) {

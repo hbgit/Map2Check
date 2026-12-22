@@ -32,6 +32,9 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/WasmRuntimeStubs.c")
     add_custom_command(
       OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/WasmRuntimeStubs.bc"
       COMMAND ${CMAKE_C_COMPILER} ${CMAKE_C_EMIT_LLVM_FLAGS}
+        # As Map2Check::wasmRtCompileFlags() (modules/frontend/wasm_lifter.hpp)
+        -DWASM_RT_USE_MMAP=0
+        -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1
         -I${WASM_RT_INCLUDE}
         ${CMAKE_CURRENT_LIST_DIR}/WasmRuntimeStubs.c
       DEPENDS ${CMAKE_CURRENT_LIST_DIR}/WasmRuntimeStubs.c

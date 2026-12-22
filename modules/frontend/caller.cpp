@@ -13,6 +13,7 @@
  **/
 
 #include "caller.hpp"
+#include "wasm_lifter.hpp"
 
 #include <stdlib.h>
 // CPP Libs
@@ -1158,6 +1159,30 @@ void Caller::applyNonDetGenerator() {
   }
 }
 
+bool Caller::definesFunction(const std::string& name) {
+  const std::string input = programHash + "-compiled.bc";
+  const std::string text = input + ".defs.ll";
+  std::ostringstream disassemble;
+  disassemble << Map2Check::optBinary << " -S " << input << " -o " << text
+              << " > /dev/null 2>&1";
+  if (system(disassemble.str().c_str()) != 0) return true;
+  std::ifstream ir(text);
+  std::string line;
+  const std::string symbol = "@" + name + "(";
+  bool defined = false;
+  while (std::getline(ir, line)) {
+    if (line.compare(0, 7, "define ") == 0 &&
+        line.find(symbol) != std::string::npos) {
+      defined = true;
+      break;
+    }
+  }
+  ir.close();
+  std::error_code ignored;
+  std::filesystem::remove(text, ignored);
+  return defined;
+}
+
 int Caller::callPass(std::string target_function, bool sv_comp) {
   std::ostringstream transformCommand;
   transformCommand.str("");
@@ -1169,6 +1194,9 @@ int Caller::callPass(std::string target_function, bool sv_comp) {
   Map2Check::Log::Info("Adding nondet pass");
   transformCommand << " -tailcallopt";
   transformCommand << " -load-pass-plugin=" << nonDetPlugin << getLibSuffix();
+  if (!this->harnessTarget.empty()) {
+    transformCommand << " -m2c-harness-target=" << this->harnessTarget;
+  }
 
   // Build the passes pipeline
   std::ostringstream passesArg;
@@ -1353,19 +1381,23 @@ void Caller::linkLLVM() {
   system(linkCommand.str().c_str());
 }
 
-std::string Caller::generateWasmWrapperStatic(const std::string& wasmOutHeaderPath,
-                                               const std::string& entryPointName) {
-  // Parse entry point name to extract module prefix
-  // e.g., w2c_0x24test__array0x2Ewasm_0x5Fstart → module is 0x24test__array0x2Ewasm
-  std::string moduleName;
-  std::string typeName = entryPointName;
-  if (entryPointName.size() > 4 && entryPointName.substr(0, 4) == "w2c_") {
-    size_t pos = entryPointName.rfind("_0x5Fstart");
-    if (pos != std::string::npos) {
-      moduleName = entryPointName.substr(4, pos - 4);
-      typeName = "w2c_" + moduleName;
-    }
-  }
+namespace {
+// The C type of a wasm value in wasm2c's code, and the nondet function that
+// makes one (NonDetPass models __VERIFIER_nondet_*: symbolic under KLEE, read
+// from the input under AFL++).
+const char* wasmNondetCall(const std::string& type) {
+  if (type == "u64") return "__VERIFIER_nondet_ulonglong()";
+  if (type == "f32") return "__VERIFIER_nondet_float()";
+  if (type == "f64") return "__VERIFIER_nondet_double()";
+  return "__VERIFIER_nondet_uint()";
+}
+}  // namespace
+
+std::string Caller::generateWasmWrapperStatic(
+    const std::string& wasmOutHeaderPath, const WasmModuleInterface& iface,
+    const std::vector<const WasmExport*>& calls) {
+  const std::string& moduleName = iface.moduleName;
+  const std::string typeName = "w2c_" + moduleName;
 
   // Use a temp file for the wrapper C source
   char tmpPath[] = "/tmp/m2c_wasm_wrapper_XXXXXX";
@@ -1375,14 +1407,56 @@ std::string Caller::generateWasmWrapperStatic(const std::string& wasmOutHeaderPa
   std::string wrapperPath = std::string(tmpPath) + ".c";
   std::string wrapperBcPath = std::string(tmpPath) + ".bc";
 
+  // main() instantiates the module and calls `calls` in order: _start for a
+  // command module; for a library (reactor) module the initializer and then
+  // the exports the user named, each with nondeterministic arguments -- an
+  // unconstrained caller. A parameter that is a pointer in the source is an
+  // i32 offset here, so it is unconstrained too: it may point anywhere in
+  // the linear memory, or outside it.
+  //
+  // The WASI imports (WasmRuntimeStubs.c) read and write the module's linear
+  // memory, and the instance pointer they receive is NULL: they reach the
+  // memory through map2check_wasi_memory, set from the module's exported
+  // memory. wasi-sdk always exports it; a module that does not gets imports
+  // that fail with EFAULT instead of a wrapper that does not compile.
+  // The initial __stack_pointer sizes the runtime's null page
+  // (map2check_wasm_set_stack_top). wasm2c names the global's field
+  // w2c_0x5F_stack_pointer ("__stack_pointer", '_' escaped).
   std::ostringstream wrapper;
   wrapper << "#include \"" << wasmOutHeaderPath << "\"\n"
           << "#include <stdlib.h>\n"
+          << "extern wasm_rt_memory_t* map2check_wasi_memory;\n"
+          << "extern void map2check_wasm_reset(void);\n"
+          << "extern void map2check_wasm_set_stack_top(unsigned long long);\n"
+          << "extern unsigned int __VERIFIER_nondet_uint(void);\n"
+          << "extern unsigned long long __VERIFIER_nondet_ulonglong(void);\n"
+          << "extern float __VERIFIER_nondet_float(void);\n"
+          << "extern double __VERIFIER_nondet_double(void);\n"
           << "int main() {\n"
           << "    " << typeName << " instance;\n"
-          << "    wasm2c_" << moduleName << "_instantiate(&instance, NULL);\n"
-          << "    " << entryPointName << "(&instance);\n"
-          << "    wasm2c_" << moduleName << "_free(&instance);\n"
+          << "    map2check_wasm_reset();\n"
+          << "    wasm2c_" << moduleName << "_instantiate(&instance";
+  for (unsigned i = 0; i < iface.importInstances; i++) wrapper << ", NULL";
+  wrapper << ");\n";
+  if (iface.exportsMemory) {
+    wrapper << "    map2check_wasi_memory = " << typeName
+            << "_memory(&instance);\n";
+  }
+  if (iface.hasStackPointer) {
+    wrapper << "    map2check_wasm_set_stack_top("
+               "instance.w2c_0x5F_stack_pointer);\n";
+  }
+  for (const WasmExport* call : calls) {
+    wrapper << "    {\n";
+    for (size_t i = 0; i < call->params.size(); i++) {
+      wrapper << "        " << call->params[i] << " a" << i << " = "
+              << wasmNondetCall(call->params[i]) << ";\n";
+    }
+    wrapper << "        " << call->cName << "(&instance";
+    for (size_t i = 0; i < call->params.size(); i++) wrapper << ", a" << i;
+    wrapper << ");\n    }\n";
+  }
+  wrapper << "    wasm2c_" << moduleName << "_free(&instance);\n"
           << "    return 0;\n"
           << "}\n";
 
@@ -1401,12 +1475,25 @@ std::string Caller::generateWasmWrapperStatic(const std::string& wasmOutHeaderPa
     wasmIncludePath = "/usr/include";
   }
   std::ostringstream compileCmd;
-  compileCmd << Map2Check::clangBinary << " -c -emit-llvm"
-             << " -I" << wasmIncludePath
+  compileCmd << Map2Check::clangBinary << " -c -emit-llvm";
+  for (const std::string& flag : Map2Check::wasmRtCompileFlags()) {
+    compileCmd << " " << flag;
+  }
+  compileCmd << " -I" << wasmIncludePath
              << " -I" << headerDir
              << " " << wrapperPath << " -o " << wrapperBcPath;
-  system(compileCmd.str().c_str());
-
+  const int status = system(compileCmd.str().c_str());
+  std::error_code ignored;
+  std::filesystem::remove(wrapperPath, ignored);
+  std::filesystem::remove(tmpPath, ignored);
+  // A main() that did not compile used to leave the run without one: the
+  // pipeline went on and ended UNKNOWN on "undefined reference to
+  // __map2check_main__". It is the lifting that failed, and it says so.
+  if (status != 0) {
+    std::filesystem::remove(wrapperBcPath, ignored);
+    throw WasmLifterError("could not compile the main() generated for the "
+                          "lifted module (" + compileCmd.str() + ")");
+  }
   return wrapperBcPath;
 }
 
